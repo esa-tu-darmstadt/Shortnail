@@ -69,22 +69,25 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<hw::
       ++it1;
       ++it2;
     } else {
+      unsigned smallerRemaining;
       unsigned *smallerAlreadyAllocated;
       unsigned *largerAlreadyAllocated;
       ArrayRef<hw::StructType::FieldInfo>::iterator *smallerIt;
-      if (member1AlreadyAllocatedBits < member2AlreadyAllocatedBits) {
+      if (remainingWidth1 < remainingWidth2) {
         smallerAlreadyAllocated = &member1AlreadyAllocatedBits;
+        smallerRemaining = remainingWidth1;
         largerAlreadyAllocated = &member2AlreadyAllocatedBits;
         smallerIt = &it1;
       } else {
         smallerAlreadyAllocated = &member2AlreadyAllocatedBits;
+        smallerRemaining = remainingWidth2;
         largerAlreadyAllocated = &member1AlreadyAllocatedBits;
         smallerIt = &it2;
       }
 
-      auto name = combineMemberNames(*smallerAlreadyAllocated, *it1, member1AlreadyAllocatedBits, *it2, member2AlreadyAllocatedBits);
-      result.push_back({StringAttr::get(ctx, name), IntegerType::get(ctx, *smallerAlreadyAllocated, IntegerType::Unsigned)});
-      *largerAlreadyAllocated += *smallerAlreadyAllocated;
+      auto name = combineMemberNames(smallerRemaining, *it1, member1AlreadyAllocatedBits, *it2, member2AlreadyAllocatedBits);
+      result.push_back({StringAttr::get(ctx, name), IntegerType::get(ctx, smallerRemaining, IntegerType::Unsigned)});
+      *largerAlreadyAllocated += smallerRemaining;
       ++*smallerIt;
       *smallerAlreadyAllocated = 0;
     }
@@ -143,7 +146,7 @@ Type convertUnionType(hw::UnionType type) {
     auto res = mergeSubsequentIntegerTypes(structType.getElements(), singleInfo);
     return hw::StructType::get(ctx, res);
   } else {
-    // TODO:
+    // TODO: no struct types
   }
 }
 
@@ -168,9 +171,12 @@ hw::StructType convertStructType(hw::StructType type) {
 }
 
 struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> {
+  using OpConversionPattern<coredsl::RegisterOp>::OpConversionPattern;
+
   LogicalResult matchAndRewrite(coredsl::RegisterOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
     if (auto unionType = dyn_cast<hw::UnionType>(op.getRegType())) {
       auto newType = convertUnionType(unionType);
+      llvm::dbgs() << newType << "\n";
       // TODO:
     } else if (auto structType = dyn_cast<hw::StructType>(op.getRegType())) {
       auto newType = convertStructType(structType);
@@ -193,6 +199,14 @@ struct CoreDSLConvertUnionRegisters
     // IDEA:
     // 1. Convert all union registers types
     // 2. Convert all reads or writes that now write the wrong type to first read the converted struct / union, then convert to the one we want
+    coredsl::ISAXOp isax = getOperation();
+    auto &ctx = getContext();
+    RewritePatternSet patterns{&ctx};
+    ConversionTarget target{ctx};
+    patterns.insert<UnionConversionPattern>(&ctx);
+    if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
+      return signalPassFailure();
+    }
   }
 };
 
