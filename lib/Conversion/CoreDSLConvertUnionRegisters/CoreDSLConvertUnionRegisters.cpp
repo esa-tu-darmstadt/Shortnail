@@ -41,13 +41,6 @@ std::string appendBitRangeToName(hw::StructType::FieldInfo field, unsigned alloc
   return field.name.str() + "_" + std::to_string(allocatedBits) + "_" + std::to_string(allocatedBits + bitsToAllocate);
 }
 
-std::string combineMemberNames(unsigned bitsToAllocate, hw::StructType::FieldInfo field1, unsigned allocatedBits1, hw::StructType::FieldInfo field2, unsigned allocatedBits2) {
-  return appendBitRangeToName(field1, allocatedBits1, bitsToAllocate) + "__" + appendBitRangeToName(field2, allocatedBits2, bitsToAllocate);
-}
-
-// TODO:
-// - generalize to more than 2 lists
-// - need to catalouge which members are now split up into which new ones
 SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types) {
   assert(types.size() > 1);
   SmallVector<hw::StructType::FieldInfo> result;
@@ -62,23 +55,26 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<Arra
   // The bits that are already allocated for the member in iterators
   SmallVector<unsigned> allocatedBits(types.size(), 0);
 
-  auto it_and_end = llvm::zip_equal(iterators, end_its);
-  auto it_end_allocated = llvm::zip_equal(iterators, end_its, allocatedBits);
-  while (!std::all_of(it_and_end.begin(), it_and_end.end(), [](auto pair){
+  auto itAndEnd = llvm::zip_equal(iterators, end_its);
+  auto itEndAllocated = llvm::zip_equal(iterators, end_its, allocatedBits);
+  while (!std::all_of(itAndEnd.begin(), itAndEnd.end(), [](auto pair){
         auto [it, end] = pair;
         return it == end;
       })) {
     // Find the iterator whose member has the fewest bits left to allocate
-    auto minIt = std::min_element(it_end_allocated.begin(), it_end_allocated.end(), [](auto item1, auto item2){
+    auto minIt = std::min_element(itEndAllocated.begin(), itEndAllocated.end(), [](auto item1, auto item2){
         auto [it1, end1, allocated1] = item1;
         auto [it2, end2, allocated2] = item2;
+        // Make sure we always get a non-end iterator as a result
         if (it1 == end1) {
           return false;
         } else if (it2 == end2) {
           return true;
         }
-        unsigned remainingBits1 = it1->type.getIntOrFloatBitWidth() - allocated1;
-        unsigned remainingBits2 = it2->type.getIntOrFloatBitWidth() - allocated2;
+        assert(allocated1 <= it1->type.getIntOrFloatBitWidth());
+        assert(allocated2 <= it2->type.getIntOrFloatBitWidth());
+        const unsigned remainingBits1 = it1->type.getIntOrFloatBitWidth() - allocated1;
+        const unsigned remainingBits2 = it2->type.getIntOrFloatBitWidth() - allocated2;
         return remainingBits1 < remainingBits2;
     });
 
@@ -111,11 +107,24 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<Arra
 
 Type convertUnionType(hw::UnionType type) {
   auto *ctx = type.getContext();
+  // For non-struct union members, which also need field infos
+  SmallVector<hw::StructType::FieldInfo> tmpFieldInfos;
+  // Preallocate so references don't get invalidated
+  tmpFieldInfos.reserve(type.getElements().size());
   SmallVector<ArrayRef<hw::StructType::FieldInfo>> fields;
   for (auto element : type.getElements()) {
-    // TODO: handle non-struct members
-    auto structType = cast<hw::StructType>(element.type);
-    fields.push_back(structType.getElements());
+    if (auto structType = dyn_cast<hw::StructType>(element.type)) {
+      fields.push_back(structType.getElements());
+    } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
+      // TODO: flatten union
+      // - treat all members of a union in a union as more union members
+      // - NOTE: could also do this in a seperate pass
+      assert(false);
+    } else {
+      auto intType = cast<IntegerType>(element.type);
+      tmpFieldInfos.push_back({StringAttr::get(ctx, ""), intType});
+      fields.push_back(tmpFieldInfos[0]);
+    }
   }
   auto structFields = mergeSubsequentIntegerTypes(fields);
   return hw::StructType::get(ctx, structFields);
