@@ -427,11 +427,15 @@ unsigned RegisterOp::getMaxIndexWidth() {
 unsigned RegisterOp::getMinIndexWidth() { return 0; }
 Type RegisterOp::getElementType() { return getRegType(); }
 
-static bool checkStructMembers(hw::StructType type) {
+template <typename StructUnionType>
+static bool checkStructUnionMembers(StructUnionType type) {
   for (auto member : type.getElements()) {
-    auto structType = dyn_cast<hw::StructType>(member.type);
-    if (structType) {
-      if (!checkStructMembers(structType)) {
+    if (auto structType = dyn_cast<hw::StructType>(member.type)) {
+      if (!checkStructUnionMembers(structType)) {
+        return false;
+      }
+    } else if (auto unionType = dyn_cast<hw::UnionType>(member.type)) {
+      if (!checkStructUnionMembers(unionType)) {
         return false;
       }
     } else if (!isHWArithIntegerType(member.type)) {
@@ -452,17 +456,21 @@ LogicalResult RegisterOp::verify() {
       return emitError("register type must be an arbitrary precision integer "
                        "with signedness semantics");
     }
-  } else {
-    auto structType = llvm::dyn_cast<hw::StructType>(getRegType());
-    if (!structType) {
-      return emitError("register type must be an arbitrary precision integer "
-                       "with signedness semantics, or a struct type");
-    }
-    if (!checkStructMembers(structType)) {
+  } else if (auto structType = dyn_cast<hw::StructType>(getRegType())) {
+    if (!checkStructUnionMembers(structType)) {
       return emitError(
-          "struct type must only contain other struct types or arbitrary "
+          "struct type must only contain unions, structs, or arbitrary "
           "precision integers with signedness semantics");
     }
+  } else if (auto unionType = dyn_cast<hw::UnionType>(getRegType())) {
+    if (!checkStructUnionMembers(unionType)) {
+      return emitError(
+          "union type must only contain unions, structs, or arbitrary "
+          "precision integers with signedness semantics");
+    }
+  } else {
+    return emitError("register type must be an arbitrary precision integer "
+                     "with signedness semantics, or a struct type");
   }
 
   // Initializer checks
@@ -733,16 +741,16 @@ static LogicalResult checkAccess(AccessOpTy op, Type requiredType) {
       expectedType = IntegerType::get(op.getContext(),
                                       intType.getWidth() * op.getAccessWidth(),
                                       intType.getSignedness());
-    } else if (auto structType =
-                   dyn_cast<circt::hw::StructType>(info->elementType)) {
+    } else if (isa<circt::hw::StructType>(info->elementType) ||
+               isa<circt::hw::UnionType>(info->elementType)) {
       if (op.getAccessWidth() == 1) {
-        expectedType = structType;
+        expectedType = info->elementType;
       } else {
         // The structs get converted to integers with ranged accesses
-        expectedType = IntegerType::get(op.getContext(),
-                                        circt::hw::getBitWidth(structType) *
-                                            op.getAccessWidth(),
-                                        IntegerType::Unsigned);
+        expectedType = IntegerType::get(
+            op.getContext(),
+            circt::hw::getBitWidth(info->elementType) * op.getAccessWidth(),
+            IntegerType::Unsigned);
       }
     } else {
       llvm_unreachable("Unexpected type");
