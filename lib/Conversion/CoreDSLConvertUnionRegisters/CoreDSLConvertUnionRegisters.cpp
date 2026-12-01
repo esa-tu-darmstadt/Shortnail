@@ -1,3 +1,15 @@
+//===- CoreDSLConvertUnionRegisters.cpp - remove union registers ----------===//
+//
+// This pass converts registers of union type, or of a struct type that contains
+// a union to struct types by splitting up the members so each member can be
+// rebuilt from the struct members.
+// This is intended to be used in combination with the
+// CoreDSLExplodeStructRegisters pass, which is why the splitting of members
+// happens such that reading union members does not require reading the entire
+// union
+//
+//===----------------------------------------------------------------------===//
+
 #include "mlir/Transforms/DialectConversion.h"
 #include "shortnail/Conversion/Passes.h"
 #include "shortnail/Dialect/CoreDSL/CoreDSLOps.h"
@@ -119,6 +131,7 @@ struct UnionRemovalInfo {
 // TODO: better name
 UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types, size_t largestTypeIdx) {
   assert(types.size() > 1);
+  assert(largestTypeIdx < types.size());
   SmallVector<hw::StructType::FieldInfo> result;
   // TODO: empty structs???
   auto *ctx = types[0][0].type.getContext();
@@ -199,7 +212,7 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
 }
 
 // TODO: we don't need to always collect the recipe
-hw::StructType convertUnionType(hw::UnionType type) {
+std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type) {
   auto *ctx = type.getContext();
   // For non-struct union members, which also need field infos
   SmallVector<hw::StructType::FieldInfo> tmpFieldInfos;
@@ -207,7 +220,7 @@ hw::StructType convertUnionType(hw::UnionType type) {
   // element is an integer
   tmpFieldInfos.reserve(type.getElements().size());
   SmallVector<ArrayRef<hw::StructType::FieldInfo>> fields;
-  ArrayRef<hw::UnionType::FieldInfo> elements;
+  ArrayRef<hw::UnionType::FieldInfo> elements = type.getElements();
   size_t maxSizeIdx = 0;
   int64_t maxSize = 0;
   for (auto [idx, element] : llvm::enumerate(elements)) {
@@ -217,7 +230,8 @@ hw::StructType convertUnionType(hw::UnionType type) {
       // them then
       fields.push_back(structType.getElements());
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
-      auto convertedUnion = convertUnionType(unionType);
+      // TODO: what to do with the recipe
+      auto [convertedUnion, recipe] = convertUnionType(unionType);
       fields.push_back(convertedUnion.getElements());
     } else {
       auto intType = cast<IntegerType>(element.type);
@@ -242,20 +256,25 @@ hw::StructType convertUnionType(hw::UnionType type) {
     memberRecipe = std::move(structFields[0]);
   }
   auto unionRecipe = std::make_unique<UnionRecipe>(type, maxElement.name.str(), std::move(memberRecipe));
-  // TDOO: return unionRecipe
-  return hw::StructType::get(ctx, combinedMembers);
+  auto resultType = hw::StructType::get(ctx, combinedMembers);
+  return std::make_pair(resultType, std::move(unionRecipe));
 }
 
 // NOTE: this is only top-level, so struct types nested within unions need to be
 // handled separately
-hw::StructType convertStructType(hw::StructType type) {
+// TODO: what do we do here?
+std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructType type) {
   SmallVector<hw::StructType::FieldInfo> fields;
   for (hw::StructType::FieldInfo field : type.getElements()) {
     Type type;
     if (auto structType = dyn_cast<hw::StructType>(field.type)) {
-      type = convertStructType(structType);
+      // TODO: what to do here?
+      auto [resultType, recipe] = convertStructType(structType);
+      type = resultType;
     } else if (auto unionType = dyn_cast<hw::UnionType>(field.type)) { 
-      type = convertUnionType(unionType);
+      // TODO: what to do here?
+      auto [resultType, recipe] = convertUnionType(unionType);
+      type = resultType;
     } else {
       type = field.type;
       // must be hwarith integer
@@ -263,26 +282,69 @@ hw::StructType convertStructType(hw::StructType type) {
     }
     fields.push_back({field.name, type});
   }
-  return hw::StructType::get(type.getContext(), fields);
+  return std::make_pair(hw::StructType::get(type.getContext(), fields), nullptr);
 }
+
+// TODO: name
+struct ConversionMapEntry {
+  Type oldType, newType;
+  std::unique_ptr<Recipe> recipe;
+};
 
 struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> {
   using OpConversionPattern<coredsl::RegisterOp>::OpConversionPattern;
 
+  llvm::StringMap<ConversionMapEntry> &registerNameToRecipe;
+
+  UnionConversionPattern(MLIRContext *ctx, llvm::StringMap<ConversionMapEntry> &registerNameToRecipe) : OpConversionPattern<coredsl::RegisterOp>(ctx),  registerNameToRecipe{registerNameToRecipe} {}
+
   LogicalResult matchAndRewrite(coredsl::RegisterOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
+    Type resultType;
     if (auto unionType = dyn_cast<hw::UnionType>(op.getRegType())) {
-      auto newType = convertUnionType(unionType);
-      llvm::dbgs() << newType << "\n";
-      // TODO:
+      auto [newType, recipe] = convertUnionType(unionType);
+      registerNameToRecipe[op.getName()] = {
+        op.getElementType(),
+        newType,
+        std::move(recipe)
+      };
+      resultType = newType;
     } else if (auto structType = dyn_cast<hw::StructType>(op.getRegType())) {
-      auto newType = convertStructType(structType);
+      auto [newType, recipe] = convertStructType(structType);
       if (newType == structType) {
         // TODO: is returning failure right here?
         return LogicalResult::failure();
       }
-      // TODO: search for unions
+      resultType = newType;
+      registerNameToRecipe[op.getName()] = {
+        op.getElementType(),
+        newType,
+        std::move(recipe)
+      };
     }
-    return LogicalResult::failure();
+    auto newOp = coredsl::RegisterOp::create(rewriter, op.getLoc(), op.getName(), op.getIsConst(), op.getIsVolatile(), op.getNumElementsAttr(), nullptr, resultType, op.getAccessMode());
+    rewriter.replaceOp(op, newOp);
+    return LogicalResult::success();
+  }
+};
+
+struct UnionRegisterGetConversion : public OpConversionPattern<coredsl::GetOp> {
+  using OpConversionPattern<coredsl::GetOp>::OpConversionPattern;
+
+  llvm::StringMap<ConversionMapEntry> &registerNameToRecipe;
+
+  UnionRegisterGetConversion(MLIRContext *ctx, llvm::StringMap<ConversionMapEntry> &registerNameToRecipe) : OpConversionPattern<coredsl::GetOp>(ctx),  registerNameToRecipe{registerNameToRecipe} {}
+
+  LogicalResult matchAndRewrite(coredsl::GetOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
+    auto it = registerNameToRecipe.find(op.getSymAttrName().strref());
+    if (it == registerNameToRecipe.end()) {
+      // TODO: is returning failure right here?
+      return LogicalResult::failure();
+    }
+    auto &[oldType, newType, recipe] = it->getValue();
+    auto newGet = coredsl::GetOp::create(rewriter, op.getLoc(), newType, op.getBase(), op.getFromAttr(), op.getToAttr(), op.getSym());
+    auto replacingOp = recipe->applyRecipe(rewriter, newGet);
+    rewriter.replaceOp(op, replacingOp);
+    return LogicalResult::success();
   }
 };
 
@@ -317,7 +379,23 @@ struct CoreDSLConvertUnionRegisters
     target.addDynamicallyLegalOp<coredsl::RegisterOp>([](coredsl::RegisterOp op){
       return !containsUnion(op.getElementType());
     });
-    patterns.insert<UnionConversionPattern>(&ctx);
+    llvm::StringMap<ConversionMapEntry> registerNameToRecipe;
+    patterns.insert<UnionConversionPattern>(&ctx, registerNameToRecipe);
+    if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
+      return signalPassFailure();
+    }
+    patterns.clear();
+    target.addDynamicallyLegalOp<coredsl::GetOp>([&registerNameToRecipe](coredsl::GetOp op){
+      auto it = registerNameToRecipe.find(op.getSym());
+      if (it == registerNameToRecipe.end()) {
+        return true;
+      }
+      // Because we are creating a register with the same name, we need to check
+      // if this is an already converted op by checking its result type
+      Type oldType = it->getValue().oldType;
+      return op.getType() == oldType;
+    });
+    patterns.insert<UnionRegisterGetConversion>(&ctx, registerNameToRecipe);
     if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
       return signalPassFailure();
     }
