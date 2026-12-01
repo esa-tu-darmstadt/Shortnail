@@ -41,14 +41,92 @@ std::string appendBitRangeToName(hw::StructType::FieldInfo field, unsigned alloc
   return field.name.str() + "_" + std::to_string(allocatedBits) + "_" + std::to_string(allocatedBits + bitsToAllocate);
 }
 
+// Recipe to rebuild the struct or union from the converted one
+// TODO: also needs a set method or a separate struct to build the struct to set
+class Recipe {
+public:
+  virtual ~Recipe() {}
+
+  virtual Value applyRecipe(ConversionPatternRewriter &rewriter, Value toBuildFrom) const = 0;
+};
+
+class StructRecipe : public Recipe {
+  hw::StructType targetType;
+
+  SmallVector<std::unique_ptr<Recipe>> members;
+
+public:
+  StructRecipe(hw::StructType targetType, SmallVector<std::unique_ptr<Recipe>> members) : targetType{targetType}, members{std::move(members)} {}
+  virtual ~StructRecipe() override = default;
+
+  virtual Value applyRecipe(ConversionPatternRewriter &rewriter, Value toBuildFrom) const override {
+    SmallVector<Value> structMembers;
+    structMembers.reserve(members.size());
+    for (const std::unique_ptr<Recipe> &member : members) {
+      structMembers.push_back(member->applyRecipe(rewriter, toBuildFrom));
+    }
+    return hw::StructCreateOp::create(rewriter, toBuildFrom.getLoc(), targetType, structMembers);
+  }
+};
+
+class UnionRecipe : public Recipe {
+  hw::UnionType unionType;
+  std::string unionMemberName;
+  std::unique_ptr<Recipe> memberRecipe;
+
+public:
+  UnionRecipe(hw::UnionType unionType, std::string memberName, std::unique_ptr<Recipe> memberRecipe) : unionType{unionType}, unionMemberName{memberName}, memberRecipe{std::move(memberRecipe)} {}
+  virtual ~UnionRecipe() override = default;
+
+  virtual Value applyRecipe(ConversionPatternRewriter &rewriter, Value toBuildFrom) const override {
+    Value v = memberRecipe->applyRecipe(rewriter, toBuildFrom);
+    return hw::UnionCreateOp::create(rewriter, toBuildFrom.getLoc(), unionType, unionMemberName, v);
+  }
+};
+
+class IntegerRecipe : public Recipe {
+  IntegerType type;
+  SmallVector<std::string> membersToGet;
+
+public:
+  IntegerRecipe(IntegerType type, SmallVector<std::string> members) : type{type}, membersToGet{std::move(members)} {}
+  virtual ~IntegerRecipe() override = default;
+
+  virtual Value applyRecipe(ConversionPatternRewriter &rewriter, Value toBuildFrom) const override {
+    SmallVector<Value> members;
+    members.reserve(membersToGet.size());
+    for (const auto &memberName : membersToGet) {
+      members.push_back(hw::StructExtractOp::create(rewriter, toBuildFrom.getLoc(), toBuildFrom, memberName));
+    }
+    Value result = members.front();
+    for (size_t i = 1, end = members.size(); i != end; ++i) {
+      result = coredsl::ConcatOp::create(rewriter, toBuildFrom.getLoc(), result, members[i]);
+    }
+    if (result.getType() != type) {
+      assert(result.getType().getIntOrFloatBitWidth() == type.getWidth());
+      result = coredsl::CastOp::create(rewriter, toBuildFrom.getLoc(), type, result);
+    }
+    return result;
+  }
+};
+
+struct UnionRemovalInfo {
+  SmallVector<hw::StructType::FieldInfo> combinedStructMembers;
+  SmallVector<std::unique_ptr<Recipe>> largestMemberBuilder;
+};
+
+// TODO: this only needs to return the recipe for the largest union member
 // TODO: better name
-SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types) {
+UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types, size_t largestTypeIdx) {
   assert(types.size() > 1);
   SmallVector<hw::StructType::FieldInfo> result;
   // TODO: empty structs???
   auto *ctx = types[0][0].type.getContext();
   SmallVector<const hw::StructType::FieldInfo*> iterators;
   SmallVector<const hw::StructType::FieldInfo*> end_its;
+  // For later rerbuildling the struct
+  SmallVector<std::string> largestMemberCurrentElementMembers;
+  SmallVector<std::unique_ptr<Recipe>> largestMemberRecipes;
   iterators.reserve(types.size());
   end_its.reserve(types.size());
 
@@ -99,28 +177,44 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<Arra
       memberName += appendBitRangeToName(*it, allocated, bitsToAllocate);
       assert(newAllocated <= it->type.getIntOrFloatBitWidth());
       if (newAllocated == it->type.getIntOrFloatBitWidth()) {
+        if (i == largestTypeIdx) {
+          largestMemberRecipes.push_back(std::make_unique<IntegerRecipe>(cast<IntegerType>(it->type), std::move(largestMemberCurrentElementMembers)));
+          largestMemberCurrentElementMembers = {};
+        }
         allocated = 0;
         ++it;
       } else {
+        if (i == largestTypeIdx) {
+          largestMemberCurrentElementMembers.push_back(memberName);
+        }
         allocated = newAllocated;
       }
     }
     result.push_back({StringAttr::get(ctx, memberName), IntegerType::get(ctx, bitsToAllocate, IntegerType::Unsigned)});
   }
-  return result;
+  return UnionRemovalInfo{
+    .combinedStructMembers = std::move(result),
+    .largestMemberBuilder = std::move(largestMemberRecipes),
+  };
 }
 
+// TODO: we don't need to always collect the recipe
 hw::StructType convertUnionType(hw::UnionType type) {
   auto *ctx = type.getContext();
   // For non-struct union members, which also need field infos
   SmallVector<hw::StructType::FieldInfo> tmpFieldInfos;
-  // Preallocate so references don't get invalidated. The worst case is that
-  // every element is an integer
+  // Preallocate so references don't get invalidated. In the worst case, every
+  // element is an integer
   tmpFieldInfos.reserve(type.getElements().size());
   SmallVector<ArrayRef<hw::StructType::FieldInfo>> fields;
-  for (auto element : type.getElements()) {
+  ArrayRef<hw::UnionType::FieldInfo> elements;
+  size_t maxSizeIdx = 0;
+  int64_t maxSize = 0;
+  for (auto [idx, element] : llvm::enumerate(elements)) {
     if (auto structType = dyn_cast<hw::StructType>(element.type)) {
-      // TODO: structs that contain structs still don't work here
+      // TODO: structs that contain structs still won't work here
+      // Could flatten the structs, but need to record how to be able to rebuild
+      // them then
       fields.push_back(structType.getElements());
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
       auto convertedUnion = convertUnionType(unionType);
@@ -131,9 +225,25 @@ hw::StructType convertUnionType(hw::UnionType type) {
       tmpFieldInfos.push_back({element.name, intType});
       fields.push_back(tmpFieldInfos.back());
     }
+    const int64_t typeSize = hw::getBitWidth(element.type);
+    if (typeSize > maxSize) {
+      maxSizeIdx = idx;
+      maxSize = typeSize;
+    }
   }
-  auto structFields = mergeSubsequentIntegerTypes(fields);
-  return hw::StructType::get(ctx, structFields);
+  auto [combinedMembers, structFields] = mergeSubsequentIntegerTypes(fields, maxSizeIdx);
+  const auto &maxElement = elements[maxSizeIdx];
+  std::unique_ptr<Recipe> memberRecipe;
+  if (auto structType = dyn_cast<hw::StructType>(maxElement.type)) {
+    memberRecipe = std::make_unique<StructRecipe>(structType, std::move(structFields));
+  } else {
+    assert(isa<IntegerType>(maxElement.type));
+    assert(structFields.size() == 1);
+    memberRecipe = std::move(structFields[0]);
+  }
+  auto unionRecipe = std::make_unique<UnionRecipe>(type, maxElement.name.str(), std::move(memberRecipe));
+  // TDOO: return unionRecipe
+  return hw::StructType::get(ctx, combinedMembers);
 }
 
 // NOTE: this is only top-level, so struct types nested within unions need to be
