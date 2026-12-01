@@ -41,6 +41,7 @@ std::string appendBitRangeToName(hw::StructType::FieldInfo field, unsigned alloc
   return field.name.str() + "_" + std::to_string(allocatedBits) + "_" + std::to_string(allocatedBits + bitsToAllocate);
 }
 
+// TODO: better name
 SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types) {
   assert(types.size() > 1);
   SmallVector<hw::StructType::FieldInfo> result;
@@ -48,6 +49,9 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<Arra
   auto *ctx = types[0][0].type.getContext();
   SmallVector<const hw::StructType::FieldInfo*> iterators;
   SmallVector<const hw::StructType::FieldInfo*> end_its;
+  iterators.reserve(types.size());
+  end_its.reserve(types.size());
+
   for (auto types : types) {
     iterators.push_back(types.begin());
     end_its.push_back(types.end());
@@ -77,6 +81,7 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<Arra
         const unsigned remainingBits2 = it2->type.getIntOrFloatBitWidth() - allocated2;
         return remainingBits1 < remainingBits2;
     });
+    assert(minIt != itEndAllocated.end());
 
     const unsigned bitsToAllocate = std::get<0>(*minIt)->type.getIntOrFloatBitWidth() - std::get<2>(*minIt);
     std::string memberName;
@@ -105,25 +110,26 @@ SmallVector<hw::StructType::FieldInfo> mergeSubsequentIntegerTypes(ArrayRef<Arra
   return result;
 }
 
-Type convertUnionType(hw::UnionType type) {
+hw::StructType convertUnionType(hw::UnionType type) {
   auto *ctx = type.getContext();
   // For non-struct union members, which also need field infos
   SmallVector<hw::StructType::FieldInfo> tmpFieldInfos;
-  // Preallocate so references don't get invalidated
+  // Preallocate so references don't get invalidated. The worst case is that
+  // every element is an integer
   tmpFieldInfos.reserve(type.getElements().size());
   SmallVector<ArrayRef<hw::StructType::FieldInfo>> fields;
   for (auto element : type.getElements()) {
     if (auto structType = dyn_cast<hw::StructType>(element.type)) {
+      // TODO: structs that contain structs still don't work here
       fields.push_back(structType.getElements());
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
-      // TODO: flatten union
-      // - treat all members of a union in a union as more union members
-      // - NOTE: could also do this in a seperate pass
-      assert(false);
+      auto convertedUnion = convertUnionType(unionType);
+      fields.push_back(convertedUnion.getElements());
     } else {
       auto intType = cast<IntegerType>(element.type);
-      tmpFieldInfos.push_back({StringAttr::get(ctx, ""), intType});
-      fields.push_back(tmpFieldInfos[0]);
+      // TODO: there may be overlap with a name in a merged struct?
+      tmpFieldInfos.push_back({element.name, intType});
+      fields.push_back(tmpFieldInfos.back());
     }
   }
   auto structFields = mergeSubsequentIntegerTypes(fields);
@@ -170,6 +176,21 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
   }
 };
 
+bool containsUnion(Type t) {
+  if (auto structType = dyn_cast<hw::StructType>(t)) {
+    for (auto element : structType.getElements()) {
+      if (containsUnion(element.type)) {
+        return true;
+      }
+    }
+    return false;
+  } else if (isa<hw::UnionType>(t)) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
 struct CoreDSLConvertUnionRegisters
     : public mlir::shortnail::impl::CoreDSLConvertUnionRegistersBase<
           CoreDSLConvertUnionRegisters> {
@@ -183,6 +204,9 @@ struct CoreDSLConvertUnionRegisters
     auto &ctx = getContext();
     RewritePatternSet patterns{&ctx};
     ConversionTarget target{ctx};
+    target.addDynamicallyLegalOp<coredsl::RegisterOp>([](coredsl::RegisterOp op){
+      return !containsUnion(op.getElementType());
+    });
     patterns.insert<UnionConversionPattern>(&ctx);
     if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
       return signalPassFailure();
