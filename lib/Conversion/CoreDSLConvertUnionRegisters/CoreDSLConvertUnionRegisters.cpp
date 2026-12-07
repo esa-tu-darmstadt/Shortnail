@@ -380,6 +380,7 @@ struct CoreDSLConvertUnionRegisters
     auto &ctx = getContext();
     RewritePatternSet patterns{&ctx};
     ConversionTarget target{ctx};
+    target.addLegalDialect<hw::HWDialect, coredsl::CoreDSLDialect>();
     target.addDynamicallyLegalOp<coredsl::RegisterOp>([](coredsl::RegisterOp op){
       return !containsUnion(op.getElementType());
     });
