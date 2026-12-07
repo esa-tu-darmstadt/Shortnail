@@ -320,9 +320,9 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
       }
       resultType = newType;
       registerNameToRecipe[op.getName()] = {
-        op.getElementType(),
-        newType,
-        std::move(recipe)
+        .oldType = op.getElementType(),
+        .newType = newType,
+        .recipe = std::move(recipe)
       };
     }
     auto newOp = coredsl::RegisterOp::create(rewriter, op.getLoc(), op.getName(), op.getIsConst(), op.getIsVolatile(), op.getNumElementsAttr(), nullptr, resultType, op.getAccessMode());
