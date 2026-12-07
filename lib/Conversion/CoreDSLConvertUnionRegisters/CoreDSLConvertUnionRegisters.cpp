@@ -175,8 +175,10 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
     assert(minIt != itEndAllocated.end());
 
     const unsigned bitsToAllocate = std::get<0>(*minIt)->type.getIntOrFloatBitWidth() - std::get<2>(*minIt);
-    std::string memberName;
+    std::string memberName = "";
 
+    bool largestTypeOver = false;
+    Type largestType;
     for (size_t i = 0, end = iterators.size(); i != end; ++i) {
       auto &it = iterators[i];
       if (it == end_its[i]) {
@@ -191,17 +193,19 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
       assert(newAllocated <= it->type.getIntOrFloatBitWidth());
       if (newAllocated == it->type.getIntOrFloatBitWidth()) {
         if (i == largestTypeIdx) {
-          largestMemberRecipes.push_back(std::make_unique<IntegerRecipe>(cast<IntegerType>(it->type), std::move(largestMemberCurrentElementMembers)));
-          largestMemberCurrentElementMembers = {};
+          largestTypeOver = true;
+          largestType = it->type;
         }
         allocated = 0;
         ++it;
       } else {
-        if (i == largestTypeIdx) {
-          largestMemberCurrentElementMembers.push_back(memberName);
-        }
         allocated = newAllocated;
       }
+    }
+    largestMemberCurrentElementMembers.push_back(memberName);
+    if (largestTypeOver) {
+      largestMemberRecipes.push_back(std::make_unique<IntegerRecipe>(cast<IntegerType>(largestType), std::move(largestMemberCurrentElementMembers)));
+      largestMemberCurrentElementMembers = {};
     }
     result.push_back({StringAttr::get(ctx, memberName), IntegerType::get(ctx, bitsToAllocate, IntegerType::Unsigned)});
   }
@@ -335,7 +339,7 @@ struct UnionRegisterGetConversion : public OpConversionPattern<coredsl::GetOp> {
   UnionRegisterGetConversion(MLIRContext *ctx, llvm::StringMap<ConversionMapEntry> &registerNameToRecipe) : OpConversionPattern<coredsl::GetOp>(ctx),  registerNameToRecipe{registerNameToRecipe} {}
 
   LogicalResult matchAndRewrite(coredsl::GetOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
-    auto it = registerNameToRecipe.find(op.getSymAttrName().strref());
+    auto it = registerNameToRecipe.find(op.getSym());
     if (it == registerNameToRecipe.end()) {
       // TODO: is returning failure right here?
       return LogicalResult::failure();
@@ -392,8 +396,8 @@ struct CoreDSLConvertUnionRegisters
       }
       // Because we are creating a register with the same name, we need to check
       // if this is an already converted op by checking its result type
-      Type oldType = it->getValue().oldType;
-      return op.getType() == oldType;
+      Type newType = it->getValue().newType;
+      return op.getType() == newType;
     });
     patterns.insert<UnionRegisterGetConversion>(&ctx, registerNameToRecipe);
     if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
