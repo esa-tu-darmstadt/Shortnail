@@ -137,7 +137,8 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
   auto *ctx = types[0][0].type.getContext();
   SmallVector<const hw::StructType::FieldInfo*> iterators;
   SmallVector<const hw::StructType::FieldInfo*> end_its;
-  // For later rerbuildling the struct
+  // Record the members of the largest type so we can rebuild the union from it
+  // This way all bits of the union will always be set
   SmallVector<std::string> largestMemberCurrentElementMembers;
   SmallVector<std::unique_ptr<Recipe>> largestMemberRecipes;
   iterators.reserve(types.size());
@@ -216,6 +217,7 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
 }
 
 // TODO: we don't need to always collect the recipe
+// If this is in the smaller part of the struct, we don't need a recipe
 std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type) {
   auto *ctx = type.getContext();
   // For non-struct union members, which also need field infos
@@ -230,8 +232,9 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionTyp
   for (auto [idx, element] : llvm::enumerate(elements)) {
     if (auto structType = dyn_cast<hw::StructType>(element.type)) {
       // TODO: structs that contain structs still won't work here
-      // Could flatten the structs, but need to record how to be able to rebuild
+      // Could flatten the structs, but need to record how to rebuild
       // them then
+      // IDEA: Pass in a recipe that will then get modified???
       fields.push_back(structType.getElements());
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
       // TODO: what to do with the recipe
@@ -269,24 +272,32 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionTyp
 // TODO: what do we do here?
 std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructType type) {
   SmallVector<hw::StructType::FieldInfo> fields;
+  SmallVector<std::unique_ptr<Recipe>> recipes;
   for (hw::StructType::FieldInfo field : type.getElements()) {
     Type type;
+    std::unique_ptr<Recipe> recipe;
     if (auto structType = dyn_cast<hw::StructType>(field.type)) {
       // TODO: what to do here?
-      auto [resultType, recipe] = convertStructType(structType);
+      auto [resultType, structRecipe] = convertStructType(structType);
       type = resultType;
-    } else if (auto unionType = dyn_cast<hw::UnionType>(field.type)) { 
+      recipe = std::move(structRecipe);
+    } else if (auto unionType = dyn_cast<hw::UnionType>(field.type)) {
       // TODO: what to do here?
-      auto [resultType, recipe] = convertUnionType(unionType);
+      auto [resultType, unionRecipe] = convertUnionType(unionType);
       type = resultType;
+      recipe = std::move(unionRecipe);
     } else {
       type = field.type;
       // must be hwarith integer
       assert(isa<IntegerType>(type) && cast<IntegerType>(type).getSignedness() != IntegerType::Signless);
+      SmallVector<std::string> members = {field.name.str()};
+      recipe = std::make_unique<IntegerRecipe>(cast<IntegerType>(type), std::move(members));
     }
     fields.push_back({field.name, type});
+    recipes.push_back(std::move(recipe));
   }
-  return std::make_pair(hw::StructType::get(type.getContext(), fields), nullptr);
+  auto recipe = std::make_unique<StructRecipe>(type, std::move(recipes));
+  return std::make_pair(hw::StructType::get(type.getContext(), fields), std::move(recipe));
 }
 
 // TODO: name
@@ -307,9 +318,9 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
     if (auto unionType = dyn_cast<hw::UnionType>(op.getRegType())) {
       auto [newType, recipe] = convertUnionType(unionType);
       registerNameToRecipe[op.getName()] = {
-        op.getElementType(),
-        newType,
-        std::move(recipe)
+        .oldType = op.getElementType(),
+        .newType = newType,
+        .recipe = std::move(recipe),
       };
       resultType = newType;
     } else if (auto structType = dyn_cast<hw::StructType>(op.getRegType())) {
@@ -322,7 +333,7 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
       registerNameToRecipe[op.getName()] = {
         .oldType = op.getElementType(),
         .newType = newType,
-        .recipe = std::move(recipe)
+        .recipe = std::move(recipe),
       };
     }
     auto newOp = coredsl::RegisterOp::create(rewriter, op.getLoc(), op.getName(), op.getIsConst(), op.getIsVolatile(), op.getNumElementsAttr(), nullptr, resultType, op.getAccessMode());
