@@ -578,35 +578,45 @@ static LogicalResult checkBitAccessOperation(BitOpTy op) {
     return op->emitError("bit index range exceeds input value width");
   }
 
+  // The offsets of the accessed bits relative to the base index.
+  // Using sign extension is safe here, as the MSB will only be set as a sign
+  // bit by MLIR
+  const int64_t signedValueWidth = valueWidth;
+  int64_t fromOffset = 0;
+  if (auto from = op.getFrom())
+    fromOffset = from->getSExtValue();
+  int64_t toOffset = fromOffset;
+  if (auto to = op.getTo())
+    toOffset = to->getSExtValue();
+
+  if (!op.getBase() && std::min(fromOffset, toOffset) < 0) {
+    return op.emitError(
+        "Negative indices in an access range are only allowed when using a "
+        "base index, as they will always be out of range without one");
+  }
+  // The base index is unsigned, i.e., it can only move the range upwards
+  if (fromOffset >= signedValueWidth) {
+    return op->emitError("bit index 'from' exceeds input value width");
+  }
+  if (toOffset >= signedValueWidth) {
+    return op->emitError("bit index 'to' exceeds input value width");
+  }
+
   if (auto base = op.getBase()) {
-    //  given the accessWidth we can further restrict the allowed index width
-    auto maxIdxWidth = llvm::Log2_64_Ceil(valueWidth - accessWidth + 1);
+    // Given the access range we can further restrict the allowed index width:
+    // The access is in bounds for the base indices
+    //   max(0, -minOffset) <= base <= valueWidth - 1 - maxOffset
+    // Thus, there are (valueWidth - accessWidth + 1) valid base indices if no
+    // offset is negative, and each bit that the range extends below the base
+    // index shifts them up by one.
+    const int64_t minOffset = std::min(fromOffset, toOffset);
+    const uint64_t numBaseIndices =
+        signedValueWidth - accessWidth + 1 - std::min<int64_t>(minOffset, 0);
+    auto maxIdxWidth = llvm::Log2_64_Ceil(numBaseIndices);
     if (base.getType().getIntOrFloatBitWidth() > maxIdxWidth) {
       return op->emitError(
                  "base address width exceeds the max required index width of ")
              << maxIdxWidth;
-    }
-  }
-
-  if (auto from = op.getFrom()) {
-    if (!op.getBase() && from->isNegative()) {
-      return op.emitError(
-          "Negative indices in an access range are only allowed when using a "
-          "base index, as they will always be out of range without one");
-    }
-    if (from->getZExtValue() >= valueWidth) {
-      return op->emitError("bit index 'from' exceeds input value width");
-    }
-
-    if (auto to = op.getTo()) {
-      if (!op.getBase() && to->isNegative()) {
-        return op.emitError(
-            "Negative indices in an access range are only allowed when using a "
-            "base index, as they will always be out of range without one");
-      }
-      if (to->getZExtValue() >= valueWidth) {
-        return op->emitError("bit index 'to' exceeds input value width");
-      }
     }
   }
 

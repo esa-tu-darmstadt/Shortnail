@@ -429,10 +429,11 @@ static WalkResult emitCoreDSLOp(mlir::raw_indented_ostream &os, Operation *op) {
           valToPy(os, extr.getBase());
         else
           os << pyZeroVal;
-        const unsigned startOffset =
-            extr.getFrom() ? extr.getFrom()->getZExtValue() : 0;
-        const unsigned endOffset =
-            extr.getTo() ? extr.getTo()->getZExtValue() : startOffset;
+        // The offsets are relative to the base index and may be negative
+        const int64_t startOffset =
+            extr.getFrom() ? extr.getFrom()->getSExtValue() : 0;
+        const int64_t endOffset =
+            extr.getTo() ? extr.getTo()->getSExtValue() : startOffset;
         os << ", " << startOffset << ", " << endOffset << ")"
            << "\n";
         return WalkResult::advance();
@@ -446,10 +447,11 @@ static WalkResult emitCoreDSLOp(mlir::raw_indented_ostream &os, Operation *op) {
           valToPy(os, bitset.getBase());
         else
           os << pyZeroVal;
-        const unsigned startOffset =
-            bitset.getFrom() ? bitset.getFrom()->getZExtValue() : 0;
-        const unsigned endOffset =
-            bitset.getTo() ? bitset.getTo()->getZExtValue() : startOffset;
+        // The offsets are relative to the base index and may be negative
+        const int64_t startOffset =
+            bitset.getFrom() ? bitset.getFrom()->getSExtValue() : 0;
+        const int64_t endOffset =
+            bitset.getTo() ? bitset.getTo()->getSExtValue() : startOffset;
         os << ", " << startOffset << ", " << endOffset << ", ";
         valToPy(os, bitset.getRhs());
         os << ")\n";
