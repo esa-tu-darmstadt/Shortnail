@@ -218,6 +218,62 @@ UnionRemovalInfo mergeIntegerTypeRanges(ArrayRef<ArrayRef<hw::StructType::FieldI
 // - Especially the logic to convert the structs is exessively complicated
 // if we try to do it in one go
 
+bool isNested(hw::StructType type) {
+  for (hw::StructType::FieldInfo field : type.getElements()) {
+    if (!isa<IntegerType>(field.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, StringRef currentStructMember);
+
+// Convert a struct that is nested within a union. This will convert any unions
+// nested inside it and flatten any nested structs
+std::pair<Type, std::unique_ptr<Recipe>> convertStructInUnion(hw::StructType type) {
+  SmallVector<hw::StructType::FieldInfo> newFields;
+  SmallVector<std::unique_ptr<Recipe>> memberRecipes;
+  const auto elements = type.getElements();
+  newFields.reserve(elements.size());
+  memberRecipes.reserve(elements.size());
+  for (hw::StructType::FieldInfo field : elements) {
+    if (auto structType = dyn_cast<hw::StructType>(field.type)) {
+      if (isNested(structType)) {
+        auto [newType, recipe] = convertStructInUnion(structType);
+        newFields.push_back(hw::StructType::FieldInfo{field.name, newType});
+        memberRecipes.push_back(std::move(recipe));
+        continue;
+      }
+      auto elements = structType.getElements();
+      // TODO: the names of the structs may also be duplicates here
+      newFields.insert(newFields.end(), elements.begin(), elements.end());
+      // TODO: need to build a struct recipe for rebuilding the struct
+      SmallVector<std::unique_ptr<Recipe>> structMemberRecipes;
+      memberRecipes.reserve(elements.size());
+      for (auto elem : elements) {
+        auto recipe = std::make_unique<IntegerRecipe>(cast<IntegerType>(elem.type), SmallVector<std::string>{elem.name.str()});
+        memberRecipes.push_back(std::move(recipe));
+      }
+      // TODO: do we need a member name here?
+      memberRecipes.push_back(std::make_unique<StructRecipe>(structType, std::move(structMemberRecipes), ""));
+    } else if (auto unionType = dyn_cast<hw::UnionType>(field.type)) {
+      auto [newType, recipe] = convertUnionType(unionType, field.name);
+      newFields.push_back(hw::StructType::FieldInfo{field.name, newType});
+      memberRecipes.push_back(std::move(recipe));
+    } else {
+      assert(isa<IntegerType>(field.type));
+      newFields.push_back(field);
+      memberRecipes.push_back(std::make_unique<IntegerRecipe>(cast<IntegerType>(field.type), SmallVector<std::string>{field.name.str()}));
+    }
+  }
+  auto *ctx = type.getContext();
+  auto resultType = hw::StructType::get(ctx, newFields);
+  // TODO: Not sure if we do need to give a member to read here
+  auto recipe = std::make_unique<StructRecipe>(resultType, std::move(memberRecipes), "");
+  return std::make_pair(resultType, std::move(recipe));
+}
+
 // TODO: we don't need to always collect the recipe
 // If this is in the smaller part of the struct, we don't need a recipe
 std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, StringRef currentStructMember) {
@@ -228,7 +284,7 @@ std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, St
   // element is an integer
   tmpFieldInfos.reserve(type.getElements().size());
   // For converting union to struct
-  SmallVector<ArrayRef<hw::StructType::FieldInfo>> fields;
+  SmallVector<ArrayRef<hw::StructType::FieldInfo>> integerOnlyFields;
   ArrayRef<hw::UnionType::FieldInfo> elements = type.getElements();
   // For creating union with new members from this one
   SmallVector<hw::UnionType::FieldInfo> unionFieldInfo;
@@ -236,31 +292,33 @@ std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, St
   size_t maxSizeIdx = 0;
   int64_t maxSize = 0;
   std::unique_ptr<Recipe> maxElementRecipe = nullptr;
-  bool haveNestedUnion = false;
+  // NOTE: if this is true, we build a union with only the innermost members
+  // converted
+  bool haveNestedStructOrUnion = false;
   for (auto [idx, element] : llvm::enumerate(elements)) {
     // TODO: Maybe move maxTypeIdx check to the front and only generate recipe when this is the current max
     // - Would need to add an option to omit generating the recipe to convertUnionType
     std::unique_ptr<Recipe> currRecipe = nullptr;
     if (auto structType = dyn_cast<hw::StructType>(element.type)) {
-      // TODO: determine whether we have a nested union here
-      // TODO: Do we handle nested structs directly, or flatten one each iteration?
-      fields.push_back(structType.getElements());
-      unionFieldInfo.push_back(element);
+      if (isNested(structType)) {
+        auto [newType, recipe] = convertStructInUnion(structType);
+        unionFieldInfo.push_back(hw::UnionType::FieldInfo{element.name, newType, element.offset});
+        haveNestedStructOrUnion = true;
+        currRecipe = std::move(recipe);
+      } else {
+        integerOnlyFields.push_back(structType.getElements());
+        unionFieldInfo.push_back(element);
+      }
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
-      // TODO: this should be converted, not the rest
-      // - In this case, we just return a union type, just with this one converted
       auto [convertedUnion, recipe] = convertUnionType(unionType, element.name);
-      haveNestedUnion = true;
-      // TODO: fields will now be unused ayways, so what do we do here?
-      // TODO: the cast here will also fail
-      fields.push_back(cast<hw::StructType>(convertedUnion).getElements());
+      haveNestedStructOrUnion = true;
       unionFieldInfo.push_back(hw::UnionType::FieldInfo{element.name, convertedUnion, element.offset});
       currRecipe = std::move(recipe);
     } else {
       auto intType = cast<IntegerType>(element.type);
       // TODO: there may be overlap with a name in a merged struct?
       tmpFieldInfos.push_back({element.name, intType});
-      fields.push_back(tmpFieldInfos.back());
+      integerOnlyFields.push_back(tmpFieldInfos.back());
       unionFieldInfo.push_back(element);
     }
     const int64_t typeSize = hw::getBitWidth(element.type);
@@ -271,7 +329,7 @@ std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, St
     }
   }
   const auto &maxElement = elements[maxSizeIdx];
-  if (haveNestedUnion) {
+  if (haveNestedStructOrUnion) {
     auto newUnionType = hw::UnionType::get(ctx, unionFieldInfo);
     if (maxElementRecipe == nullptr) {
       // TODO: rebuild it!!!
@@ -280,8 +338,7 @@ std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, St
     auto unionRecipe = std::make_unique<UnionRecipe>(type, maxElement.name.str(), std::move(maxElementRecipe));
     return std::make_pair(newUnionType, std::move(unionRecipe));
   }
-  // TODO: only merge type ranges if we convert this union
-  auto [combinedMembers, structFields] = mergeIntegerTypeRanges(fields, maxSizeIdx);
+  auto [combinedMembers, structFields] = mergeIntegerTypeRanges(integerOnlyFields, maxSizeIdx);
   std::unique_ptr<Recipe> memberRecipe;
   if (auto structType = dyn_cast<hw::StructType>(maxElement.type)) {
     memberRecipe = std::make_unique<StructRecipe>(structType, std::move(structFields), currentStructMember);
@@ -302,6 +359,7 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructT
     Type type;
     std::unique_ptr<Recipe> recipe;
     if (auto structType = dyn_cast<hw::StructType>(field.type)) {
+      // TODO: this might also need a member name
       auto [resultType, structRecipe] = convertStructType(structType);
       type = resultType;
       recipe = std::move(structRecipe);
