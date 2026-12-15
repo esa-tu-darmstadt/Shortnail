@@ -30,6 +30,8 @@ using namespace mlir;
 using namespace mlir::shortnail;
 using namespace circt;
 
+using llvm::StringMap;
+
 namespace {
 
 // TODO: maybe avoid std::string allocation (maybe via Twine)
@@ -308,11 +310,13 @@ struct ConversionMapEntry {
 struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> {
   using OpConversionPattern<coredsl::RegisterOp>::OpConversionPattern;
 
-  llvm::StringMap<ConversionMapEntry> &registerNameToRecipe;
+  StringMap<ConversionMapEntry> &registerNameToRecipe;
+  StringMap<bool> &registerAlreadyVisited;
 
-  UnionConversionPattern(MLIRContext *ctx, llvm::StringMap<ConversionMapEntry> &registerNameToRecipe) : OpConversionPattern<coredsl::RegisterOp>(ctx),  registerNameToRecipe{registerNameToRecipe} {}
+  UnionConversionPattern(MLIRContext *ctx, StringMap<ConversionMapEntry> &registerNameToRecipe, StringMap<bool> &registerAlreadyVisited) : OpConversionPattern<coredsl::RegisterOp>(ctx),  registerNameToRecipe{registerNameToRecipe}, registerAlreadyVisited{registerAlreadyVisited} {}
 
   LogicalResult matchAndRewrite(coredsl::RegisterOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
+    assert(!registerAlreadyVisited[op.getSymName()] && "The register should not be visited twice in one run of the pattern");
     Type resultType;
     if (auto unionType = dyn_cast<hw::UnionType>(op.getRegType())) {
       auto [newType, recipe] = convertUnionType(unionType, "");
@@ -335,6 +339,7 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
         .recipe = std::move(recipe),
       };
     }
+    registerAlreadyVisited[op.getName()] = true;
     auto newOp = coredsl::RegisterOp::create(rewriter, op.getLoc(), op.getName(), op.getIsConst(), op.getIsVolatile(), op.getNumElementsAttr(), nullptr, resultType, op.getAccessMode());
     rewriter.replaceOp(op, newOp);
     return LogicalResult::success();
@@ -344,9 +349,9 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
 struct UnionRegisterGetConversion : public OpConversionPattern<coredsl::GetOp> {
   using OpConversionPattern<coredsl::GetOp>::OpConversionPattern;
 
-  llvm::StringMap<ConversionMapEntry> &registerNameToRecipe;
+  StringMap<ConversionMapEntry> &registerNameToRecipe;
 
-  UnionRegisterGetConversion(MLIRContext *ctx, llvm::StringMap<ConversionMapEntry> &registerNameToRecipe) : OpConversionPattern<coredsl::GetOp>(ctx),  registerNameToRecipe{registerNameToRecipe} {}
+  UnionRegisterGetConversion(MLIRContext *ctx, StringMap<ConversionMapEntry> &registerNameToRecipe) : OpConversionPattern<coredsl::GetOp>(ctx),  registerNameToRecipe{registerNameToRecipe} {}
 
   LogicalResult matchAndRewrite(coredsl::GetOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
     auto it = registerNameToRecipe.find(op.getSym());
@@ -386,18 +391,24 @@ struct CoreDSLConvertUnionRegisters
     // IDEA for recursive usage:
     // - Iteratively convert structs
     // - Only convert the bottommost union in one step
-    // - Problem: can't use a register containing a union as legalizer
-    // - Does not fix recursive structs in unions
+    // - Problem: can't use a register containing a union as check for the legalizer
+    //   - Does not fix nested structs in unions
+    //     - Could do these iteratively too
+    //   - IDEA: Bool map that gets set to true when we're done
     coredsl::ISAXOp isax = getOperation();
     auto &ctx = getContext();
     RewritePatternSet patterns{&ctx};
     ConversionTarget target{ctx};
     target.addLegalDialect<hw::HWDialect, coredsl::CoreDSLDialect>();
-    target.addDynamicallyLegalOp<coredsl::RegisterOp>([](coredsl::RegisterOp op){
-      return !containsUnion(op.getElementType());
+    StringMap<bool> registerAlreadyVisited;
+    target.addDynamicallyLegalOp<coredsl::RegisterOp>([&registerAlreadyVisited](coredsl::RegisterOp op){
+      if (containsUnion(op.getElementType())) {
+        return registerAlreadyVisited[op.getSymName()];
+      }
+      return true;
     });
-    llvm::StringMap<ConversionMapEntry> registerNameToRecipe;
-    patterns.insert<UnionConversionPattern>(&ctx, registerNameToRecipe);
+    StringMap<ConversionMapEntry> registerNameToRecipe;
+    patterns.insert<UnionConversionPattern>(&ctx, registerNameToRecipe, registerAlreadyVisited);
     if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
       return signalPassFailure();
     }
