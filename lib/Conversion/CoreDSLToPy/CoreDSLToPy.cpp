@@ -132,23 +132,23 @@ handleWordWiseAccess(Op op,
   // `op.getBase()` returns the *old* operand.
 
   // determine the access range
-  const unsigned startOffset =
+  const int64_t startOffset =
       op.hasSingleIdxAccess()
-          ? (op.getFrom() ? op.getFrom()->getZExtValue() : 0)
-          : std::min(op.getFrom()->getZExtValue(), op.getTo()->getZExtValue());
-  const unsigned endOffset =
+          ? (op.getFrom() ? op.getFrom()->getSExtValue() : 0)
+          : std::min(op.getFrom()->getSExtValue(), op.getTo()->getSExtValue());
+  const int64_t endOffset =
       op.hasSingleIdxAccess()
           ? startOffset
-          : std::max(op.getFrom()->getZExtValue(), op.getTo()->getZExtValue());
+          : std::max(op.getFrom()->getSExtValue(), op.getTo()->getSExtValue());
 
   auto baseAddr = op.getBase();
   const std::string baseAddrStr =
       baseAddr ? valToPyStr(baseAddr) + ".as_int()" : "";
 
-  for (unsigned i = startOffset; i <= endOffset; ++i) {
+  for (int64_t i = startOffset; i <= endOffset; ++i) {
     std::string addr;
-    // Calculate the access address by adding an offset, but simply use
-    // baseAddr for an offset of zero
+    // Calculate the access address by adding an offset, which may be negative
+    // in combination with a base index
     if (baseAddr) {
       addr = baseAddrStr + " + " + std::to_string(i);
     } else {
