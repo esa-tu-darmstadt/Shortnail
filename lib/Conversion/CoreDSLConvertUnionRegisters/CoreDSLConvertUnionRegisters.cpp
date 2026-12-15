@@ -295,9 +295,6 @@ std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, St
   return std::make_pair(resultType, std::move(unionRecipe));
 }
 
-// NOTE: this is only top-level, so struct types nested within unions need to be
-// handled separately
-// TODO: what do we do here?
 std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructType type) {
   SmallVector<hw::StructType::FieldInfo> fields;
   SmallVector<std::unique_ptr<Recipe>> recipes;
@@ -305,13 +302,10 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructT
     Type type;
     std::unique_ptr<Recipe> recipe;
     if (auto structType = dyn_cast<hw::StructType>(field.type)) {
-      // TODO: what to do here?
       auto [resultType, structRecipe] = convertStructType(structType);
       type = resultType;
       recipe = std::move(structRecipe);
     } else if (auto unionType = dyn_cast<hw::UnionType>(field.type)) {
-      // TODO: what to do here?
-      // TODO: need to put the member here
       auto [resultType, unionRecipe] = convertUnionType(unionType, field.name);
       type = resultType;
       recipe = std::move(unionRecipe);
