@@ -32,18 +32,6 @@ using namespace circt;
 
 namespace {
 
-// Examples:
-// struct { i32 a, b } and struct {i16 x, y; i32 z}
-// => { i16 x_a_upper, y_a_lower; i32 b_z }
-// struct { i32 a, b } and i32 x
-// => struct { i32 a_x, b }
-// struct { i16 a, b, c } and i64 x
-// => struct { i16 a_x, b_x, c_x, x_lower }
-
-// IDEA: descend recursively into the smaller item
-// struct { struct {i16 a, b}, i32 c } and i64 x
-// => first descend into struct 1 then 2 to split up
-
 // TODO: maybe avoid std::string allocation (maybe via Twine)
 std::string appendBitRangeToName(hw::StructType::FieldInfo field, unsigned allocatedBits, unsigned bitsToAllocate) {
   // If we allocate the entire member, just use the name
@@ -66,16 +54,23 @@ class StructRecipe : public Recipe {
   hw::StructType targetType;
 
   SmallVector<std::unique_ptr<Recipe>> members;
+  // The member this struct is derived from. Empty string if we do not need to derive it
+  // Needed for nested structs / unions
+  StringRef memberDerivedFrom;
 
 public:
-  StructRecipe(hw::StructType targetType, SmallVector<std::unique_ptr<Recipe>> members) : targetType{targetType}, members{std::move(members)} {}
+  StructRecipe(hw::StructType targetType, SmallVector<std::unique_ptr<Recipe>> members, StringRef memberDerivedFrom) : targetType{targetType}, members{std::move(members)}, memberDerivedFrom{memberDerivedFrom} {}
   virtual ~StructRecipe() override = default;
 
   virtual Value applyRecipe(ConversionPatternRewriter &rewriter, Value toBuildFrom) const override {
     SmallVector<Value> structMembers;
     structMembers.reserve(members.size());
+    Value inputValue = toBuildFrom;
+    if (!memberDerivedFrom.empty()) {
+      inputValue = hw::StructExtractOp::create(rewriter, toBuildFrom.getLoc(), toBuildFrom, memberDerivedFrom);
+    }
     for (const std::unique_ptr<Recipe> &member : members) {
-      structMembers.push_back(member->applyRecipe(rewriter, toBuildFrom));
+      structMembers.push_back(member->applyRecipe(rewriter, inputValue));
     }
     return hw::StructCreateOp::create(rewriter, toBuildFrom.getLoc(), targetType, structMembers);
   }
@@ -127,7 +122,6 @@ struct UnionRemovalInfo {
   SmallVector<std::unique_ptr<Recipe>> largestMemberBuilder;
 };
 
-// TODO: this only needs to return the recipe for the largest union member
 // TODO: better name
 UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types, size_t largestTypeIdx) {
   assert(types.size() > 1);
@@ -159,8 +153,8 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
       })) {
     // Find the iterator whose member has the fewest bits left to allocate
     auto minIt = std::min_element(itEndAllocated.begin(), itEndAllocated.end(), [](auto item1, auto item2){
-        auto [it1, end1, allocated1] = item1;
-        auto [it2, end2, allocated2] = item2;
+        const auto [it1, end1, allocated1] = item1;
+        const auto [it2, end2, allocated2] = item2;
         // Make sure we always get a non-end iterator as a result
         if (it1 == end1) {
           return false;
@@ -216,9 +210,15 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
   };
 }
 
+// TODO: Make this only convert the lowest level struct
+// - This way we can iteratively apply the pattern until all unions are gone,
+// without needing to implement complicated logic to convert nested unions
+// - Especially the logic to convert the structs is exessively complicated
+// if we try to do it in one go
+
 // TODO: we don't need to always collect the recipe
 // If this is in the smaller part of the struct, we don't need a recipe
-std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type) {
+std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, StringRef currentStructMember) {
   auto *ctx = type.getContext();
   // For non-struct union members, which also need field infos
   SmallVector<hw::StructType::FieldInfo> tmpFieldInfos;
@@ -231,14 +231,12 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionTyp
   int64_t maxSize = 0;
   for (auto [idx, element] : llvm::enumerate(elements)) {
     if (auto structType = dyn_cast<hw::StructType>(element.type)) {
-      // TODO: structs that contain structs still won't work here
-      // Could flatten the structs, but need to record how to rebuild
-      // them then
-      // IDEA: Pass in a recipe that will then get modified???
+      // TODO: Do we handle nested structs directly, or flatten one each iteration?
       fields.push_back(structType.getElements());
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
-      // TODO: what to do with the recipe
-      auto [convertedUnion, recipe] = convertUnionType(unionType);
+      // TODO: this should be converted, not the rest
+      // - In this case, we just return a union type, just with this one converted
+      auto [convertedUnion, recipe] = convertUnionType(unionType, currentStructMember);
       fields.push_back(convertedUnion.getElements());
     } else {
       auto intType = cast<IntegerType>(element.type);
@@ -256,7 +254,7 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionTyp
   const auto &maxElement = elements[maxSizeIdx];
   std::unique_ptr<Recipe> memberRecipe;
   if (auto structType = dyn_cast<hw::StructType>(maxElement.type)) {
-    memberRecipe = std::make_unique<StructRecipe>(structType, std::move(structFields));
+    memberRecipe = std::make_unique<StructRecipe>(structType, std::move(structFields), currentStructMember);
   } else {
     assert(isa<IntegerType>(maxElement.type));
     assert(structFields.size() == 1);
@@ -283,7 +281,8 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructT
       recipe = std::move(structRecipe);
     } else if (auto unionType = dyn_cast<hw::UnionType>(field.type)) {
       // TODO: what to do here?
-      auto [resultType, unionRecipe] = convertUnionType(unionType);
+      // TODO: need to put the member here
+      auto [resultType, unionRecipe] = convertUnionType(unionType, field.name);
       type = resultType;
       recipe = std::move(unionRecipe);
     } else {
@@ -296,7 +295,7 @@ std::pair<hw::StructType, std::unique_ptr<Recipe>> convertStructType(hw::StructT
     fields.push_back({field.name, type});
     recipes.push_back(std::move(recipe));
   }
-  auto recipe = std::make_unique<StructRecipe>(type, std::move(recipes));
+  auto recipe = std::make_unique<StructRecipe>(type, std::move(recipes), "");
   return std::make_pair(hw::StructType::get(type.getContext(), fields), std::move(recipe));
 }
 
@@ -316,7 +315,7 @@ struct UnionConversionPattern : public OpConversionPattern<coredsl::RegisterOp> 
   LogicalResult matchAndRewrite(coredsl::RegisterOp op, OpAdaptor, ConversionPatternRewriter &rewriter) const override {
     Type resultType;
     if (auto unionType = dyn_cast<hw::UnionType>(op.getRegType())) {
-      auto [newType, recipe] = convertUnionType(unionType);
+      auto [newType, recipe] = convertUnionType(unionType, "");
       registerNameToRecipe[op.getName()] = {
         .oldType = op.getElementType(),
         .newType = newType,
@@ -384,9 +383,11 @@ struct CoreDSLConvertUnionRegisters
   using CoreDSLConvertUnionRegistersBase::CoreDSLConvertUnionRegistersBase;
 
   void runOnOperation() override {
-    // IDEA:
-    // 1. Convert all union registers types
-    // 2. Convert all reads or writes that now write the wrong type to first read the converted struct / union, then convert to the one we want
+    // IDEA for recursive usage:
+    // - Iteratively convert structs
+    // - Only convert the bottommost union in one step
+    // - Problem: can't use a register containing a union as legalizer
+    // - Does not fix recursive structs in unions
     coredsl::ISAXOp isax = getOperation();
     auto &ctx = getContext();
     RewritePatternSet patterns{&ctx};
