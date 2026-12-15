@@ -125,7 +125,7 @@ struct UnionRemovalInfo {
 };
 
 // TODO: better name
-UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types, size_t largestTypeIdx) {
+UnionRemovalInfo mergeIntegerTypeRanges(ArrayRef<ArrayRef<hw::StructType::FieldInfo>> types, size_t largestTypeIdx) {
   assert(types.size() > 1);
   assert(largestTypeIdx < types.size());
   SmallVector<hw::StructType::FieldInfo> result;
@@ -220,40 +220,68 @@ UnionRemovalInfo mergeSubsequentIntegerTypes(ArrayRef<ArrayRef<hw::StructType::F
 
 // TODO: we don't need to always collect the recipe
 // If this is in the smaller part of the struct, we don't need a recipe
-std::pair<hw::StructType, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, StringRef currentStructMember) {
+std::pair<Type, std::unique_ptr<Recipe>> convertUnionType(hw::UnionType type, StringRef currentStructMember) {
   auto *ctx = type.getContext();
   // For non-struct union members, which also need field infos
   SmallVector<hw::StructType::FieldInfo> tmpFieldInfos;
   // Preallocate so references don't get invalidated. In the worst case, every
   // element is an integer
   tmpFieldInfos.reserve(type.getElements().size());
+  // For converting union to struct
   SmallVector<ArrayRef<hw::StructType::FieldInfo>> fields;
   ArrayRef<hw::UnionType::FieldInfo> elements = type.getElements();
+  // For creating union with new members from this one
+  SmallVector<hw::UnionType::FieldInfo> unionFieldInfo;
+  unionFieldInfo.reserve(elements.size());
   size_t maxSizeIdx = 0;
   int64_t maxSize = 0;
+  std::unique_ptr<Recipe> maxElementRecipe = nullptr;
+  bool haveNestedUnion = false;
   for (auto [idx, element] : llvm::enumerate(elements)) {
+    // TODO: Maybe move maxTypeIdx check to the front and only generate recipe when this is the current max
+    // - Would need to add an option to omit generating the recipe to convertUnionType
+    std::unique_ptr<Recipe> currRecipe = nullptr;
     if (auto structType = dyn_cast<hw::StructType>(element.type)) {
+      // TODO: determine whether we have a nested union here
       // TODO: Do we handle nested structs directly, or flatten one each iteration?
       fields.push_back(structType.getElements());
+      unionFieldInfo.push_back(element);
     } else if (auto unionType = dyn_cast<hw::UnionType>(element.type)) {
       // TODO: this should be converted, not the rest
       // - In this case, we just return a union type, just with this one converted
-      auto [convertedUnion, recipe] = convertUnionType(unionType, currentStructMember);
-      fields.push_back(convertedUnion.getElements());
+      auto [convertedUnion, recipe] = convertUnionType(unionType, element.name);
+      haveNestedUnion = true;
+      // TODO: fields will now be unused ayways, so what do we do here?
+      // TODO: the cast here will also fail
+      fields.push_back(cast<hw::StructType>(convertedUnion).getElements());
+      unionFieldInfo.push_back(hw::UnionType::FieldInfo{element.name, convertedUnion, element.offset});
+      currRecipe = std::move(recipe);
     } else {
       auto intType = cast<IntegerType>(element.type);
       // TODO: there may be overlap with a name in a merged struct?
       tmpFieldInfos.push_back({element.name, intType});
       fields.push_back(tmpFieldInfos.back());
+      unionFieldInfo.push_back(element);
     }
     const int64_t typeSize = hw::getBitWidth(element.type);
     if (typeSize > maxSize) {
       maxSizeIdx = idx;
       maxSize = typeSize;
+      maxElementRecipe = std::move(currRecipe);
     }
   }
-  auto [combinedMembers, structFields] = mergeSubsequentIntegerTypes(fields, maxSizeIdx);
   const auto &maxElement = elements[maxSizeIdx];
+  if (haveNestedUnion) {
+    auto newUnionType = hw::UnionType::get(ctx, unionFieldInfo);
+    if (maxElementRecipe == nullptr) {
+      // TODO: rebuild it!!!
+      // THis means the recipe is a member that was not changed, so we can just build it based on the type
+    }
+    auto unionRecipe = std::make_unique<UnionRecipe>(type, maxElement.name.str(), std::move(maxElementRecipe));
+    return std::make_pair(newUnionType, std::move(unionRecipe));
+  }
+  // TODO: only merge type ranges if we convert this union
+  auto [combinedMembers, structFields] = mergeIntegerTypeRanges(fields, maxSizeIdx);
   std::unique_ptr<Recipe> memberRecipe;
   if (auto structType = dyn_cast<hw::StructType>(maxElement.type)) {
     memberRecipe = std::make_unique<StructRecipe>(structType, std::move(structFields), currentStructMember);
@@ -394,7 +422,6 @@ struct CoreDSLConvertUnionRegisters
     // - Problem: can't use a register containing a union as check for the legalizer
     //   - Does not fix nested structs in unions
     //     - Could do these iteratively too
-    //   - IDEA: Bool map that gets set to true when we're done
     coredsl::ISAXOp isax = getOperation();
     auto &ctx = getContext();
     RewritePatternSet patterns{&ctx};
@@ -402,6 +429,7 @@ struct CoreDSLConvertUnionRegisters
     target.addLegalDialect<hw::HWDialect, coredsl::CoreDSLDialect>();
     StringMap<bool> registerAlreadyVisited;
     target.addDynamicallyLegalOp<coredsl::RegisterOp>([&registerAlreadyVisited](coredsl::RegisterOp op){
+      // A register with a union is only illegal if we have not already done one conversion step
       if (containsUnion(op.getElementType())) {
         return registerAlreadyVisited[op.getSymName()];
       }
