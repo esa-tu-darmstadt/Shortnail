@@ -1,5 +1,5 @@
-#ifndef SHORTNAIL_LIB_CONVERSION_STRUCTUTILS_H
-#define SHORTNAIL_LIB_CONVERSION_STRUCTUTILS_H
+#ifndef SHORTNAIL_LIB_CONVERSION_COREDSLEXPLODESTRUCTS_STRUCTUTILS_H
+#define SHORTNAIL_LIB_CONVERSION_COREDSLEXPLODESTRUCTS_STRUCTUTILS_H
 
 #include "circt/Dialect/HW/HWTypes.h"
 #include "mlir/IR/Builders.h"
@@ -19,4 +19,4 @@ Value buildStruct(OpBuilder &b, Location loc, circt::hw::StructType type,
 } // namespace shortnail
 } // namespace mlir
 
-#endif // SHORTNAIL_LIB_CONVERSION_STRUCTUTILS_H
+#endif // SHORTNAIL_LIB_CONVERSION_COREDSLEXPLODESTRUCTS_STRUCTUTILS_H
