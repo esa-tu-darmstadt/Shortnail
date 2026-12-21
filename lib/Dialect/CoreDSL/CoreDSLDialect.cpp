@@ -14,11 +14,14 @@
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HWArith/HWArithDialect.h"
 #include "circt/Dialect/HWArith/HWArithOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/InliningUtils.h"
 
 using namespace mlir;
@@ -120,11 +123,52 @@ struct ConvertNonSignlessHWConstantToHWArith
   }
 };
 
+// Converts the selection between the constants 1 and 0 to a cast of the
+// condition.
+//
+// This pattern is a workaround for the upstream pattern SelectToExtUI, which
+// does the same using arith.extui, even though that operation does not support
+// the non-signless integer types used by CoreDSL.
+struct SelectOneOrZeroToCast : public OpRewritePattern<arith::SelectOp> {
+  // The benefit must be higher than the one of the upstream pattern
+  SelectOneOrZeroToCast(MLIRContext *ctx)
+      : OpRewritePattern<arith::SelectOp>(ctx, /*benefit=*/2) {}
+
+  LogicalResult matchAndRewrite(arith::SelectOp op,
+                                PatternRewriter &rewriter) const override {
+    auto type = dyn_cast<IntegerType>(op.getType());
+    if (!type || type.isSignless() || type.getWidth() == 1) {
+      return failure();
+    }
+
+    const bool isCondition = matchPattern(op.getTrueValue(), m_One()) &&
+                             matchPattern(op.getFalseValue(), m_Zero());
+    const bool isInverted = matchPattern(op.getTrueValue(), m_Zero()) &&
+                            matchPattern(op.getFalseValue(), m_One());
+    if (!isCondition && !isInverted) {
+      return failure();
+    }
+
+    Location loc = op.getLoc();
+    auto bitType = rewriter.getIntegerType(1, /*isSigned=*/false);
+    Value bit =
+        hwarith::CastOp::create(rewriter, loc, bitType, op.getCondition());
+    if (isInverted) {
+      Value one = hwarith::ConstantOp::create(
+          rewriter, loc, bitType, rewriter.getIntegerAttr(bitType, 1));
+      bit = XorOp::create(rewriter, loc, bit, one);
+    }
+    rewriter.replaceOpWithNewOp<CastOp>(op, type, bit);
+    return success();
+  }
+};
+
 } // namespace
 
 void CoreDSLDialect::getCanonicalizationPatterns(
     RewritePatternSet &results) const {
-  results.add<ConvertNonSignlessHWConstantToHWArith>(getContext());
+  results.add<ConvertNonSignlessHWConstantToHWArith, SelectOneOrZeroToCast>(
+      getContext());
 }
 
 #include "shortnail/Dialect/CoreDSL/CoreDSLDialect.cpp.inc"
