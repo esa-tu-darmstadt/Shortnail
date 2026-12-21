@@ -129,7 +129,6 @@ UnionRemovalInfo mergeIntegerTypeRanges(ArrayRef<ArrayRef<hw::StructType::FieldI
   assert(types.size() > 1);
   assert(largestTypeIdx < types.size());
   SmallVector<hw::StructType::FieldInfo> result;
-  // TODO: empty structs???
   auto *ctx = types[0][0].type.getContext();
   SmallVector<const hw::StructType::FieldInfo*> iterators;
   SmallVector<const hw::StructType::FieldInfo*> end_its;
@@ -248,7 +247,6 @@ std::pair<Type, std::unique_ptr<Recipe>> convertStructInUnion(hw::StructType typ
       auto elements = structType.getElements();
       // TODO: the names of the structs may also be duplicates here
       newFields.insert(newFields.end(), elements.begin(), elements.end());
-      // TODO: need to build a struct recipe for rebuilding the struct
       SmallVector<std::unique_ptr<Recipe>> structMemberRecipes;
       memberRecipes.reserve(elements.size());
       for (auto elem : elements) {
