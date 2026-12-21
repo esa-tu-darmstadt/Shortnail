@@ -10,7 +10,7 @@
 #include "shortnail/Dialect/CoreDSL/CoreDSLDialect.h"
 #include "shortnail/Dialect/CoreDSL/CoreDSLDirectives.h"
 
-#include "circt/Dialect/HW/HWOps.h"
+#include "circt/Dialect/HW/HWTypes.h"
 #include "circt/Dialect/HWArith/HWArithOps.h"
 #include "circt/Dialect/HWArith/HWArithTypes.h"
 
@@ -427,21 +427,16 @@ unsigned RegisterOp::getMaxIndexWidth() {
 unsigned RegisterOp::getMinIndexWidth() { return 0; }
 Type RegisterOp::getElementType() { return getRegType(); }
 
-static bool checkStructMembers(hw::StructType type) {
-  if (type.getElements().empty()) {
-    return false;
-  }
-  for (auto member : type.getElements()) {
-    auto structType = dyn_cast<hw::StructType>(member.type);
-    if (structType) {
-      if (!checkStructMembers(structType)) {
-        return false;
-      }
-    } else if (!isHWArithIntegerType(member.type)) {
-      return false;
-    }
-  }
-  return true;
+// Struct registers are split into one register per (nested) struct member.
+// Hence, all members must be valid register types, and there must be at least
+// one.
+static bool isValidRegisterStruct(hw::StructType type) {
+  return !type.getElements().empty() &&
+         llvm::all_of(type.getElements(), [](const auto &member) {
+           auto nested = dyn_cast<hw::StructType>(member.type);
+           return nested ? isValidRegisterStruct(nested)
+                         : isHWArithIntegerType(member.type);
+         });
 }
 
 LogicalResult RegisterOp::verify() {
@@ -450,23 +445,19 @@ LogicalResult RegisterOp::verify() {
     return emitError("register fields of size 0 are invalid");
   }
 
-  if (isa<IntegerType>(getRegType())) {
-    if (!isHWArithIntegerType(getRegType())) {
-      return emitError("register type must be an arbitrary precision integer "
-                       "with signedness semantics");
-    }
-  } else {
-    auto structType = llvm::dyn_cast<hw::StructType>(getRegType());
-    if (!structType) {
-      return emitError("register type must be an arbitrary precision integer "
-                       "with signedness semantics, or a struct type");
-    }
-    if (!checkStructMembers(structType)) {
+  if (auto structType = dyn_cast<hw::StructType>(getRegType())) {
+    if (!isValidRegisterStruct(structType)) {
       return emitError(
           "struct type must be non-empty and only contain other non-empty "
           "struct types or arbitrary precision integers with signedness "
           "semantics");
     }
+    if (isShimed()) {
+      return emitError("struct types are only allowed for local registers");
+    }
+  } else if (!isHWArithIntegerType(getRegType())) {
+    return emitError("register type must be an arbitrary precision integer "
+                     "with signedness semantics, or a struct type");
   }
 
   // Initializer checks
@@ -743,25 +734,15 @@ template <typename AccessOpTy>
 static LogicalResult checkAccess(AccessOpTy op, Type requiredType) {
   if (auto info = op.getMemInfo()) {
     // Calculate the expected type: element type width * access width while
-    // keeping the signedness
-    Type expectedType;
-    if (auto intType = dyn_cast<IntegerType>(info->elementType)) {
-      expectedType = IntegerType::get(op.getContext(),
-                                      intType.getWidth() * op.getAccessWidth(),
-                                      intType.getSignedness());
-    } else if (auto structType =
-                   dyn_cast<circt::hw::StructType>(info->elementType)) {
-      if (op.getAccessWidth() == 1) {
-        expectedType = structType;
-      } else {
-        // The structs get converted to integers with ranged accesses
-        expectedType = IntegerType::get(op.getContext(),
-                                        circt::hw::getBitWidth(structType) *
-                                            op.getAccessWidth(),
-                                        IntegerType::Unsigned);
-      }
-    } else {
-      llvm_unreachable("Unexpected type");
+    // keeping the signedness. Ranged accesses of structs use the unsigned
+    // concatenation of all members instead.
+    Type expectedType = info->elementType;
+    if (op.getAccessWidth() != 1) {
+      auto intType = dyn_cast<IntegerType>(info->elementType);
+      expectedType = IntegerType::get(
+          op.getContext(),
+          hw::getBitWidth(info->elementType) * op.getAccessWidth(),
+          intType ? intType.getSignedness() : IntegerType::Unsigned);
     }
     if (expectedType != requiredType) {
       return op.emitError("type mismatch, referencing storage of type ")

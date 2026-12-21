@@ -10,6 +10,7 @@
 #define SHORTNAIL_DIALECT_COREDSL_COREDSLOPS_TD
 
 include "CoreDSLInterfaces.td"
+include "circt/Dialect/HW/HWTypes.td"
 include "circt/Dialect/HWArith/HWArithTypes.td"
 include "mlir/IR/OpAsmInterface.td"
 include "mlir/IR/EnumAttr.td"
@@ -204,12 +205,18 @@ def CoreDSL_RegisterOp :
     - `local`: Access a custom register or register file instantiated by SCAIE-V.
     - (`core_fp`: Reserved for future F/D-extension use).
 
+    Registers with the access mode `local` may also have a struct type, whose
+    members are arbitrary precision integers with signedness semantics or other
+    structs. The `-coredsl-explode-struct-registers` pass splits them into
+    scalar registers. An initializer is not supported for struct registers.
+
     Examples:
     ```
     coredsl.register core_x @X[32] : ui32
     coredsl.register core_pc @PC : ui32
     coredsl.register local @MY_REG = 44 : ui14
     coredsl.register const local @MY_REG_FIELD[3] = [282, 999, 151] : ui37
+    coredsl.register local @MY_STRUCTS[4] : !hw.struct<x: ui32, y: si8>
     ```
   }];
 
@@ -332,7 +339,7 @@ class CoreDSL_AccessOp<string mnemonic, string lhsAssemblyFormat, string rhsAsse
 
 def CoreDSL_GetOp : CoreDSL_AccessOp<"get", "$sym", "`:` type($result) attr-dict",
                                     (ins FlatSymbolRefAttr:$sym), 
-                                    (outs AnyType:$result),
+                                    (outs AnyTypeOf<[HWArithIntegerType, StructType]>:$result),
                                     /*extraClassDecls=*/"Operation* resolveSymbol(); std::optional<MemInfo> getMemInfo();",
                                     /*isRangeAccessOptional=*/"true"> {
   let summary = "Reads from architectural state.";
@@ -345,12 +352,18 @@ def CoreDSL_GetOp : CoreDSL_AccessOp<"get", "$sym", "`:` type($result) attr-dict
     though here we use a slightly different notation with a base index and
     constant from/to offsets.
 
+    Accessing a single element of a struct register yields the struct. A range
+    of elements is returned as unsigned integer instead, in which the first
+    member of each struct is located in the most significant bits.
+
     Examples:
     ```
     %pc  = coredsl.get @X : ui32
     %addr = coredsl.get @X[%rs1 : ui5] : ui32
     %half_le = coredsl.get @MEM[%addr : ui32, 1:0] : ui16 // little-endian
     %word_be = coredsl.get @MEM[%addr : ui32, 0:3] : ui32 // big-endian
+    %struct = coredsl.get @MY_STRUCTS[%i : ui2] : !hw.struct<x: ui32, y: si8>
+    %bits = coredsl.get @MY_STRUCTS[%i : ui2, 1:0] : ui80
     ```
   }];
 
@@ -358,7 +371,7 @@ def CoreDSL_GetOp : CoreDSL_AccessOp<"get", "$sym", "`:` type($result) attr-dict
 }
 
 def CoreDSL_SetOp : CoreDSL_AccessOp<"set", "$sym", "`=` $value `:` type($value) attr-dict",
-                                    (ins FlatSymbolRefAttr:$sym, AnyType:$value),
+                                    (ins FlatSymbolRefAttr:$sym, AnyTypeOf<[HWArithIntegerType, StructType]>:$value),
                                     (outs), /*extraClassDecls=*/"Operation* resolveSymbol(); std::optional<MemInfo> getMemInfo();",
                                     /*isRangeAccessOptional=*/"true", [],
                                     /*folderPrototype=*/"LogicalResult $cppClass::fold(FoldAdaptor adaptor, SmallVectorImpl<OpFoldResult> &results)",
@@ -374,12 +387,18 @@ def CoreDSL_SetOp : CoreDSL_AccessOp<"set", "$sym", "`=` $value `:` type($value)
     though here we use a slightly different notation with a base index and
     constant from/to offsets.
 
+    Accessing a single element of a struct register takes the struct. A range
+    of elements takes an unsigned integer instead, in which the first member of
+    each struct is located in the most significant bits.
+
     Examples:
     ```
     coredsl.set @PC = %0 : ui32
     coredsl.set @X[%rd : ui5] = %1 : ui32
     coredsl.set @MEM[%addr : ui32, 1:0] = %2 : ui16 // little-endian
     coredsl.set @MEM[%addr : ui32, 0:3] = %3 : ui32 // big-endian
+    coredsl.set @MY_STRUCTS[%i : ui2] = %4 : !hw.struct<x: ui32, y: si8>
+    coredsl.set @MY_STRUCTS[%i : ui2, 1:0] = %5 : ui80
     ```
   }];
 
