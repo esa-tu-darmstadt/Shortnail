@@ -30,4 +30,27 @@ coredsl.isax "ConstantStructMemberAsIndex" {
     }
     return
   }
+
+  coredsl.register local const @LUT[4] = [1, 2, 3, 4] : ui32
+
+  // The access is replaced by the initial value of the register
+  // CHECK-LABEL: func.func @loopCarriedConstRegisterIndex
+  func.func @loopCarriedConstRegisterIndex(%lb : index, %ub : index, %step : index) {
+    // CHECK-NOT: hw.constant
+    // CHECK: %[[VAL:.*]] = hwarith.constant {{[1-4]}} : ui32
+    // CHECK-NOT: coredsl.get
+    // CHECK: coredsl.set @O = %[[VAL]] : ui32
+    %0 = hwarith.constant 1 : ui2
+    %1 = hwarith.constant -7 : si32
+    %2 = hw.struct_create (%0, %1) : !hw.struct<x: ui2, y: si32>
+    %3 = scf.for %i = %lb to %ub step %step iter_args(%s = %2) -> !hw.struct<x: ui2, y: si32> {
+      %4 = hw.struct_extract %s["x"] : !hw.struct<x: ui2, y: si32>
+      %5 = coredsl.get @LUT[%4 : ui2] : ui32
+      coredsl.set @O = %5 : ui32
+      %x, %y = hw.struct_explode %s : !hw.struct<x: ui2, y: si32>
+      %6 = hw.struct_create (%x, %y) : !hw.struct<x: ui2, y: si32>
+      scf.yield %6 : !hw.struct<x: ui2, y: si32>
+    }
+    return
+  }
 }

@@ -16,7 +16,6 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpImplementation.h"
 
 using namespace circt::hwarith;
@@ -854,13 +853,14 @@ LogicalResult GetOp::canonicalize(GetOp op, PatternRewriter &rewriter) {
   // Perform constant propagation, replace by a constant if feasible!
   int64_t initIdx = 0;
   if (auto accessIdx = op.getBase()) {
-    // Do not rely on a specific constant op, as folding may also materialize
-    // constants of other dialects
-    APInt idx;
-    if (!matchPattern(accessIdx, m_ConstantInt(&idx)))
+    // Folding may leave an invalid non-signless hw.constant, see
+    // ConvertNonSignlessHWConstantToHWArith. Wait until it was replaced: the
+    // canonicalizer then visits this op again.
+    auto constIdx = accessIdx.getDefiningOp<ConstantOp>();
+    if (!constIdx)
       return failure();
 
-    initIdx = idx.getZExtValue();
+    initIdx = constIdx.getRawValue().getZExtValue();
   }
 
   // For now we only handle single element constant accesses
