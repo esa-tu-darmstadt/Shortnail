@@ -15,6 +15,10 @@ The YAML is consumed by the Python patch generator (gen_patches.py).
 -output : Output path for the YAML analysis file
 ```
 
+### `-coredsl-convert-union-registers`
+
+_Convert union registers and their usages to non-union values_
+
 ### `-coredsl-explode-struct-registers`
 
 _Divide struct registers into multiple scalar registers_
