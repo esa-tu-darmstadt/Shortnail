@@ -7,6 +7,10 @@
 namespace mlir {
 namespace shortnail {
 
+// Appends the types of all scalars contained in the (nested) struct (or scalar)
+// `type`, in declaration order
+void flattenStructType(Type type, SmallVectorImpl<Type> &scalarTypes);
+
 // Appends all scalars contained in the (nested) struct (or scalar) `value`, in
 // declaration order
 void flattenStruct(OpBuilder &b, Location loc, Value value,

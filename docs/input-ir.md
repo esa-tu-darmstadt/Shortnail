@@ -70,7 +70,7 @@ Shortnail relies on the [MLIR standard](https://mlir.llvm.org/docs/Dialects/Buil
 
 Structs use CIRCT's `!hw.struct` type, e.g. `!hw.struct<x: ui32, y: si8>`. The members of struct registers must be unsigned or signed integers, or other non-empty structs.
 
-Known limitation: canonicalization fails if it accesses the members of a constant struct, i.e. a `hw.struct_create` whose operands are constants ([llvm/circt#11309](https://github.com/llvm/circt/issues/11309)). The error is `'hw.constant' op result #0 must be a signless integer bitvector`, and the tool may abort. Besides `-canonicalize`, this affects all passes that canonicalize internally, such as `-inline` and `-coredsl-to-python`.
+Known limitation: canonicalization fails if it accesses the members of a constant struct, i.e. a `hw.struct_create` whose operands are constants ([llvm/circt#11309](https://github.com/llvm/circt/issues/11309)). The error is `'hw.constant' op result #0 must be a signless integer bitvector`, and the tool may abort. Besides `-canonicalize`, this affects all passes that canonicalize internally, such as `-inline` and `-coredsl-to-python`. To avoid it, run `-coredsl-explode-struct-registers` and `-coredsl-explode-struct-values` before these passes.
 
 ### ISAX structure
 
