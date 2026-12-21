@@ -19,6 +19,22 @@ The YAML is consumed by the Python patch generator (gen_patches.py).
 
 _Divide struct registers into multiple scalar registers_
 
+Replaces every `coredsl.register` with a struct type by one scalar register
+per (nested) struct member. Aliases of struct registers are divided in the
+same way.
+
+The new symbols are named "EXPLODED{N}_{REG}_{MEMBER}", where N is an index
+that is unique per member to avoid name collisions.
+
+Accesses to a single element are rewritten to one access per member,
+combined with `hw.struct_create` and `hw.struct_extract`. Accesses to a
+range of elements use an unsigned integer instead of structs, so they are
+combined with `coredsl.concat` and `coredsl.bitextract`. The first member of
+each struct is located in the most significant bits.
+
+Passes that lower registers, such as `-coredsl-to-python`, only support
+scalar registers. Hence, this pass must run before them.
+
 ### `-coredsl-legalize-cf`
 
 _Legalize cf operations by converting them to scf_
