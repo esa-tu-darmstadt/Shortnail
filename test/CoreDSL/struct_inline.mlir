@@ -3,7 +3,7 @@
 // integer types, which is invalid and needs to be corrected by a cleanup
 // canonicalizer pattern in shortnail
 
-// RUN: shortnail-opt %s -inline -canonicalize -cse | FileCheck %s
+// RUN: shortnail-opt %s -inline | FileCheck %s
 
 // CHECK-LABEL: coredsl.isax "FunctionsWithStructArgInline"
 coredsl.isax "FunctionsWithStructArgInline" {

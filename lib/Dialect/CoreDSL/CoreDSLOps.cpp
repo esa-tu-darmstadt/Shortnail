@@ -505,9 +505,11 @@ static ParseResult parseInitializer(OpAsmParser &parser, ElementsAttr &attr,
   Type regType;
   if (failed(parser.parseOptionalEqual())) {
     // No initializer, but we still need a type!
-    auto res = parser.parseColonType(regType);
+    if (failed(parser.parseColonType(regType))) {
+      return failure();
+    }
     regTypeAttr = TypeAttr::get(regType);
-    return res;
+    return success();
   }
 
   auto valuesLoc = parser.getCurrentLocation();
@@ -524,12 +526,13 @@ static ParseResult parseInitializer(OpAsmParser &parser, ElementsAttr &attr,
   if ((succeeded(parseInt()) || succeeded(parser.parseCommaSeparatedList(
                                     AsmParser::Delimiter::Square, parseInt))) &&
       succeeded(parser.parseColonType(regType))) {
-    if (!isa<IntegerType>(regType)) {
+    auto intType = dyn_cast<IntegerType>(regType);
+    if (!intType) {
       return parser.emitError(
           valuesLoc, "initializers are only supported for integer registers");
     }
-    unsigned targetWidth = regType.getIntOrFloatBitWidth();
-    bool isSigned = cast<IntegerType>(regType).isSigned();
+    unsigned targetWidth = intType.getWidth();
+    bool isSigned = intType.isSigned();
 
     // Validate ranges and resize APInts to match register type bitwidth
     for (auto &v : values) {

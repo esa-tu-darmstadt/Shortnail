@@ -93,24 +93,30 @@ namespace {
 
 // This pattern is a workaround until https://github.com/llvm/circt/issues/11309
 // is fixed
-// Folding a hw.struct_extract of a constant struct member materializes a
-// hw.constant op, even if the member has a non-signless integer type, which
-// hw.constant does not support
+// Folding a hw.struct_extract or hw.struct_explode of a constant struct
+// materializes hw.constant ops, even if the members have non-signless integer
+// types, which hw.constant does not support
 struct ConvertNonSignlessHWConstantToHWArith
     : public OpRewritePattern<hw::ConstantOp> {
   using OpRewritePattern<hw::ConstantOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(hw::ConstantOp op,
                                 PatternRewriter &rewriter) const override {
-    auto type = op.getResult().getType();
-    auto intType = cast<IntegerType>(type);
-    if (!intType.isSignless()) {
-      auto hwConst = hwarith::ConstantOp::create(rewriter, op.getLoc(), intType,
-                                                 op.getValueAttr());
-      rewriter.replaceOp(op, hwConst);
-      return success();
+    if (cast<IntegerType>(op.getType()).isSignless()) {
+      return failure();
     }
-    return failure();
+    // Folding a hw.struct_explode creates multiple constants at once. Replace
+    // all of them, as the IR must be valid after applying a pattern.
+    for (auto constOp :
+         llvm::make_early_inc_range(op->getBlock()->getOps<hw::ConstantOp>())) {
+      auto type = cast<IntegerType>(constOp.getType());
+      if (!type.isSignless()) {
+        rewriter.setInsertionPoint(constOp);
+        rewriter.replaceOpWithNewOp<hwarith::ConstantOp>(
+            constOp, type, constOp.getValueAttr());
+      }
+    }
+    return success();
   }
 };
 

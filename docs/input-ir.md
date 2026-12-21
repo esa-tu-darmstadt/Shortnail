@@ -60,12 +60,15 @@ Shortnail expects to parse a valid, textual MLIR file. We refer the reader to th
 | [`func`](https://mlir.llvm.org/docs/Dialects/Func/) | `func`, `call` | MLIR | Function definitions and calls |
 | [`scf`](https://mlir.llvm.org/docs/Dialects/SCFDialect/) | `if`, `while`, `for` | MLIR | Structured control-flow constructs | 
 | [`hwarith`](https://circt.llvm.org/docs/Dialects/HWArith/) | all | CIRCT | Basic bit-width-aware arithmetic operations |
+| [`hw`](https://circt.llvm.org/docs/Dialects/HW/) | `struct_create`, `struct_extract`, `struct_inject`, `struct_explode` | CIRCT | Struct values |
 | `coredsl` | all | Shortnail | Instructions, registers, address spaces, access to architectural state, additional bit-width-aware arithmetic operations |
 
 ## Input format specification
 
 ### Types
 Shortnail relies on the [MLIR standard](https://mlir.llvm.org/docs/Dialects/Builtin/#integertype) unsigned and signed types, e.g. `ui32` or `si17`. Unfortunately, these types cannot be used in conjunction with the upstream `scf` dialect, hence a conversion to a signless type (e.g. `i1`) is necessary in some situations.
+
+Structs use CIRCT's `!hw.struct` type, e.g. `!hw.struct<x: ui32, y: si8>`. They must not be empty, and may only contain unsigned and signed integers, and other structs.
 
 ### ISAX structure
 
@@ -90,7 +93,10 @@ coredsl.register core_x  @X[32] : ui32   // RISC-V standard registers via SCAIE-
 coredsl.register core_pc @PC : ui32      // Program counter via SCAIE-V
 coredsl.register local   @RGB[3] : ui10  // ISAX-internal memory module
 coredsl.register local   @ACC = 0 : si48 // Zero-initialized ISAX-internal memory module
+coredsl.register local   @S[4] : !hw.struct<x: ui32, y: si8> // ISAX-internal struct registers
 ```
+
+Only `local` registers may have a struct type, and they cannot carry an initializer. The `-coredsl-explode-struct-registers` pass replaces them by one register per struct member.
 
 #### Address space
 A `coredsl.addrspace` represents a named address space with given element and address types. Again, a protocol specifier selects from a range of implementations.

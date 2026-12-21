@@ -37,7 +37,7 @@ coredsl.isax "ConstantStructMemberAsIndex" {
   // CHECK-LABEL: func.func @loopCarriedConstRegisterIndex
   func.func @loopCarriedConstRegisterIndex(%lb : index, %ub : index, %step : index) {
     // CHECK-NOT: hw.constant
-    // CHECK: %[[VAL:.*]] = hwarith.constant {{[1-4]}} : ui32
+    // CHECK: %[[VAL:.*]] = hwarith.constant 2 : ui32
     // CHECK-NOT: coredsl.get
     // CHECK: coredsl.set @O = %[[VAL]] : ui32
     %0 = hwarith.constant 1 : ui2
@@ -52,5 +52,21 @@ coredsl.isax "ConstantStructMemberAsIndex" {
       scf.yield %6 : !hw.struct<x: ui2, y: si32>
     }
     return
+  }
+
+  // Folding the hw.struct_explode creates multiple constants at once
+  // CHECK-LABEL: func.func @explodeConstantStruct
+  func.func @explodeConstantStruct() -> (ui2, si8, si8) {
+    // CHECK-NOT: hw.
+    // CHECK-DAG: %[[X:.*]] = hwarith.constant 2 : ui2
+    // CHECK-DAG: %[[Y:.*]] = hwarith.constant -128 : si8
+    // CHECK-DAG: %[[Z:.*]] = hwarith.constant 3 : si8
+    // CHECK: return %[[X]], %[[Y]], %[[Z]] : ui2, si8, si8
+    %0 = hwarith.constant 2 : ui2
+    %1 = hwarith.constant -128 : si8
+    %2 = hwarith.constant 3 : si8
+    %3 = hw.struct_create (%0, %1, %2) : !hw.struct<x: ui2, y: si8, z: si8>
+    %x, %y, %z = hw.struct_explode %3 : !hw.struct<x: ui2, y: si8, z: si8>
+    return %x, %y, %z : ui2, si8, si8
   }
 }
