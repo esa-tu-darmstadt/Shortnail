@@ -11,7 +11,6 @@
 
 #include "circt/Dialect/Comb/CombDialect.h"
 #include "circt/Dialect/HW/HWDialect.h"
-#include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HWArith/HWArithDialect.h"
 #include "circt/Dialect/HWArith/HWArithOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -94,35 +93,6 @@ void CoreDSLDialect::initialize() {
 
 namespace {
 
-// This pattern is a workaround until https://github.com/llvm/circt/issues/11309
-// is fixed
-// Folding a hw.struct_extract or hw.struct_explode of a constant struct
-// materializes hw.constant ops, even if the members have non-signless integer
-// types, which hw.constant does not support
-struct ConvertNonSignlessHWConstantToHWArith
-    : public OpRewritePattern<hw::ConstantOp> {
-  using OpRewritePattern<hw::ConstantOp>::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(hw::ConstantOp op,
-                                PatternRewriter &rewriter) const override {
-    if (cast<IntegerType>(op.getType()).isSignless()) {
-      return failure();
-    }
-    // Folding a hw.struct_explode creates multiple constants at once. Replace
-    // all of them, as the IR must be valid after applying a pattern.
-    for (auto constOp :
-         llvm::make_early_inc_range(op->getBlock()->getOps<hw::ConstantOp>())) {
-      auto type = cast<IntegerType>(constOp.getType());
-      if (!type.isSignless()) {
-        rewriter.setInsertionPoint(constOp);
-        rewriter.replaceOpWithNewOp<hwarith::ConstantOp>(
-            constOp, type, constOp.getValueAttr());
-      }
-    }
-    return success();
-  }
-};
-
 // Converts the selection between the constants 1 and 0 to a cast of the
 // condition.
 //
@@ -167,8 +137,7 @@ struct SelectOneOrZeroToCast : public OpRewritePattern<arith::SelectOp> {
 
 void CoreDSLDialect::getCanonicalizationPatterns(
     RewritePatternSet &results) const {
-  results.add<ConvertNonSignlessHWConstantToHWArith, SelectOneOrZeroToCast>(
-      getContext());
+  results.add<SelectOneOrZeroToCast>(getContext());
 }
 
 #include "shortnail/Dialect/CoreDSL/CoreDSLDialect.cpp.inc"

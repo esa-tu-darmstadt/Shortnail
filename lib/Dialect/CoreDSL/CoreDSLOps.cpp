@@ -856,9 +856,6 @@ LogicalResult GetOp::canonicalize(GetOp op, PatternRewriter &rewriter) {
   // Perform constant propagation, replace by a constant if feasible!
   int64_t initIdx = 0;
   if (auto accessIdx = op.getBase()) {
-    // Folding may leave an invalid non-signless hw.constant, see
-    // ConvertNonSignlessHWConstantToHWArith. Wait until it was replaced: the
-    // canonicalizer then visits this op again.
     auto constIdx = accessIdx.getDefiningOp<ConstantOp>();
     if (!constIdx)
       return failure();
