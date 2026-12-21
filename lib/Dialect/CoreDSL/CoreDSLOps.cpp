@@ -16,6 +16,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpImplementation.h"
 
 using namespace circt::hwarith;
@@ -524,6 +525,10 @@ static ParseResult parseInitializer(OpAsmParser &parser, ElementsAttr &attr,
   if ((succeeded(parseInt()) || succeeded(parser.parseCommaSeparatedList(
                                     AsmParser::Delimiter::Square, parseInt))) &&
       succeeded(parser.parseColonType(regType))) {
+    if (!isa<IntegerType>(regType)) {
+      return parser.emitError(
+          valuesLoc, "initializers are only supported for integer registers");
+    }
     unsigned targetWidth = regType.getIntOrFloatBitWidth();
     bool isSigned = cast<IntegerType>(regType).isSigned();
 
@@ -849,12 +854,13 @@ LogicalResult GetOp::canonicalize(GetOp op, PatternRewriter &rewriter) {
   // Perform constant propagation, replace by a constant if feasible!
   int64_t initIdx = 0;
   if (auto accessIdx = op.getBase()) {
-    auto *defOp = accessIdx.getDefiningOp();
-    if (!defOp || !defOp->hasTrait<OpTrait::ConstantLike>())
+    // Do not rely on a specific constant op, as folding may also materialize
+    // constants of other dialects
+    APInt idx;
+    if (!matchPattern(accessIdx, m_ConstantInt(&idx)))
       return failure();
 
-    assert(isa<ConstantOp>(defOp));
-    initIdx = cast<ConstantOp>(defOp).getRawValue().getZExtValue();
+    initIdx = idx.getZExtValue();
   }
 
   // For now we only handle single element constant accesses

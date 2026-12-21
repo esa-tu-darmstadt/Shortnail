@@ -33,7 +33,10 @@ combined with `coredsl.concat` and `coredsl.bitextract`. The first member of
 each struct is located in the most significant bits.
 
 Passes that lower registers, such as `-coredsl-to-python`, only support
-scalar registers. Hence, this pass must run before them.
+scalar registers. Hence, this pass must run before them. Note that it only
+removes struct registers, not struct values: `hw.struct_create` and
+`hw.struct_extract` remain until canonicalization folds them, which is not
+possible for struct values that pass through control flow, e.g. `scf.if`.
 
 ### `-coredsl-legalize-cf`
 

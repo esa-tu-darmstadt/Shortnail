@@ -1,4 +1,4 @@
-// RUN: shortnail-opt %s -coredsl-explode-struct-registers -canonicalize | shortnail-opt | FileCheck %s
+// RUN: shortnail-opt %s -coredsl-explode-struct-registers -canonicalize | shortnail-opt | FileCheck %s --implicit-check-not=hw.struct
 
 // All struct operations fold away when only members of registers are modified
 // CHECK-LABEL: coredsl.isax "Canonicalize"
@@ -9,10 +9,8 @@ coredsl.isax "Canonicalize" {
   // CHECK-LABEL: func.func @modifyNestedMember
   // CHECK-SAME: %[[V:[^:]*]]: si8
   func.func @modifyNestedMember(%v : si8) {
-    // CHECK-NOT: hw.struct
     // CHECK: %[[B:.*]] = coredsl.get @EXPLODED0_R_a_b : ui32
     // CHECK: %[[D:.*]] = coredsl.get @EXPLODED2_R_d : ui32
-    // CHECK-NOT: hw.struct
     // CHECK: coredsl.set @EXPLODED0_R_a_b = %[[B]] : ui32
     // CHECK-NEXT: coredsl.set @EXPLODED1_R_a_c = %[[V]] : si8
     // CHECK-NEXT: coredsl.set @EXPLODED2_R_d = %[[D]] : ui32
@@ -27,7 +25,6 @@ coredsl.isax "Canonicalize" {
 
   // CHECK-LABEL: func.func @memberToScalar
   func.func @memberToScalar() {
-    // CHECK-NOT: hw.struct
     // CHECK: %[[D:.*]] = coredsl.get @EXPLODED2_R_d : ui32
     // CHECK-NEXT: coredsl.set @SCALAR = %[[D]] : ui32
     %0 = coredsl.get @R : !hw.struct<a: !hw.struct<b: ui32, c: si8>, d: ui32>

@@ -24,6 +24,8 @@ namespace {
 // The scalar register / alias that replaces one (nested) struct member
 struct ExplodedField {
   StringAttr symbol;
+  // The names of all enclosing members and the member itself, e.g. "_a_b"
+  std::string path;
   IntegerType type;
 };
 
@@ -33,17 +35,17 @@ using ExplodedFieldsMap = llvm::StringMap<SmallVector<ExplodedField>>;
 
 } // namespace
 
-// Calls `callback` for every scalar in the struct, in declaration order.
-// The passed name consists of `name` and the names of all enclosing members.
-static void
-forEachScalar(hw::StructType type, const Twine &name,
-              function_ref<void(const Twine &, IntegerType)> callback) {
+// Appends all scalars in the struct, in declaration order. The symbols are not
+// set yet.
+static void collectFields(hw::StructType type, const Twine &path,
+                          SmallVectorImpl<ExplodedField> &fields) {
   for (const hw::StructType::FieldInfo &member : type.getElements()) {
     StringRef memberName = member.name.getValue();
     if (auto nested = dyn_cast<hw::StructType>(member.type)) {
-      forEachScalar(nested, name + "_" + memberName, callback);
+      collectFields(nested, path + "_" + memberName, fields);
     } else {
-      callback(name + "_" + memberName, cast<IntegerType>(member.type));
+      fields.push_back({/*symbol=*/nullptr, (path + "_" + memberName).str(),
+                        cast<IntegerType>(member.type)});
     }
   }
 }
@@ -74,40 +76,33 @@ static ExplodedFieldsMap explodeStateElements(coredsl::ISAXOp isax) {
     }
     OpBuilder b(reg);
     auto &fields = explodedFields[reg.getSymName()];
-    forEachScalar(structType, reg.getSymName(),
-                  [&](const Twine &name, IntegerType type) {
-                    auto newReg = cast<coredsl::RegisterOp>(b.clone(*reg));
-                    newReg.setSymNameAttr(getUniqueSymbol(name));
-                    newReg.setRegType(type);
-                    fields.push_back({newReg.getSymNameAttr(), type});
-                  });
+    collectFields(structType, /*path=*/"", fields);
+    for (ExplodedField &field : fields) {
+      field.symbol = getUniqueSymbol(reg.getSymName() + field.path);
+      auto newReg = cast<coredsl::RegisterOp>(b.clone(*reg));
+      newReg.setSymNameAttr(field.symbol);
+      newReg.setRegType(field.type);
+    }
+    reg.erase();
   }
 
+  // Aliases always reference a register or address space, never another alias
   for (auto alias :
        llvm::make_early_inc_range(isax.getOps<coredsl::AliasOp>())) {
-    auto reg = dyn_cast<coredsl::RegisterOp>(*alias.resolveSymbol());
-    if (!reg || !isa<hw::StructType>(reg.getRegType())) {
+    auto found = explodedFields.find(alias.getRef());
+    if (found == explodedFields.end()) {
       continue;
     }
     OpBuilder b(alias);
-    auto &fields = explodedFields[alias.getSymName()];
-    ArrayRef<ExplodedField> regFields = explodedFields[alias.getRef()];
-    forEachScalar(cast<hw::StructType>(reg.getRegType()), alias.getSymName(),
-                  [&](const Twine &name, IntegerType type) {
-                    auto newAlias = cast<coredsl::AliasOp>(b.clone(*alias));
-                    newAlias.setSymNameAttr(getUniqueSymbol(name));
-                    newAlias.setRef(regFields[fields.size()].symbol);
-                    fields.push_back({newAlias.getSymNameAttr(), type});
-                  });
-    alias.erase();
-  }
-
-  // The aliases are resolved by now, so the registers are no longer needed
-  for (auto reg :
-       llvm::make_early_inc_range(isax.getOps<coredsl::RegisterOp>())) {
-    if (isa<hw::StructType>(reg.getRegType())) {
-      reg.erase();
+    SmallVector<ExplodedField> fields = found->second;
+    for (ExplodedField &field : fields) {
+      auto newAlias = cast<coredsl::AliasOp>(b.clone(*alias));
+      newAlias.setRef(field.symbol);
+      field.symbol = getUniqueSymbol(alias.getSymName() + field.path);
+      newAlias.setSymNameAttr(field.symbol);
     }
+    explodedFields[alias.getSymName()] = std::move(fields);
+    alias.erase();
   }
   return explodedFields;
 }

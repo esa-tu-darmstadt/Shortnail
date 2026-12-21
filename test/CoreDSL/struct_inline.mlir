@@ -1,7 +1,7 @@
-// This tests whether function inlining works in combination with structs,
-// because the inliner emits hw.constant ops with non-signless integer types
-// when folding hw.struct_extract, which is invalid and needed to be corrected
-// by a cleanup canonicalizer pattern in shortnail
+// This tests whether function inlining works in combination with structs.
+// Folding hw.struct_extract materializes hw.constant ops with non-signless
+// integer types, which is invalid and needs to be corrected by a cleanup
+// canonicalizer pattern in shortnail
 
 // RUN: shortnail-opt %s -inline -canonicalize -cse | FileCheck %s
 

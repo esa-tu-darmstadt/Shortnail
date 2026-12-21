@@ -109,3 +109,10 @@ coredsl.isax "" {
   // expected-error @+1 {{struct types are only allowed for local registers}}
   coredsl.register core_fp @F[32] : !hw.struct<x: ui16, y: ui16>
 }
+
+// -----
+
+coredsl.isax "" {
+  // expected-error @+1 {{initializers are only supported for integer registers}}
+  coredsl.register local @INIT = 4 : !hw.struct<x: ui32>
+}
