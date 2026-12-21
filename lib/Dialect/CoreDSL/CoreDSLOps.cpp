@@ -428,6 +428,9 @@ unsigned RegisterOp::getMinIndexWidth() { return 0; }
 Type RegisterOp::getElementType() { return getRegType(); }
 
 static bool checkStructMembers(hw::StructType type) {
+  if (type.getElements().empty()) {
+    return false;
+  }
   for (auto member : type.getElements()) {
     auto structType = dyn_cast<hw::StructType>(member.type);
     if (structType) {
@@ -460,8 +463,9 @@ LogicalResult RegisterOp::verify() {
     }
     if (!checkStructMembers(structType)) {
       return emitError(
-          "struct type must only contain other struct types or arbitrary "
-          "precision integers with signedness semantics");
+          "struct type must be non-empty and only contain other non-empty "
+          "struct types or arbitrary precision integers with signedness "
+          "semantics");
     }
   }
 
@@ -728,6 +732,8 @@ LogicalResult ConcatOp::inferReturnTypes(
 template <typename AccessOpTy>
 static LogicalResult checkAccess(AccessOpTy op, Type requiredType) {
   if (auto info = op.getMemInfo()) {
+    // Calculate the expected type: element type width * access width while
+    // keeping the signedness
     Type expectedType;
     if (auto intType = dyn_cast<IntegerType>(info->elementType)) {
       expectedType = IntegerType::get(op.getContext(),
@@ -747,8 +753,6 @@ static LogicalResult checkAccess(AccessOpTy op, Type requiredType) {
     } else {
       llvm_unreachable("Unexpected type");
     }
-    // Calculate the expected type: element type width * access width while
-    // keeping the signedness
     if (expectedType != requiredType) {
       return op.emitError("type mismatch, referencing storage of type ")
              << info->elementType << " with access width of "

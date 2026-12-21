@@ -67,3 +67,17 @@ coredsl.isax "" {
   // expected-error @+1 {{Const registers must be initialized}}
   coredsl.register local const @C1 : ui32
 }
+
+// -----
+
+coredsl.isax "" {
+  // expected-error @+1 {{struct type must be non-empty}}
+  coredsl.register local @EMPTY : !hw.struct<>
+}
+
+// -----
+
+coredsl.isax "" {
+  // expected-error @+1 {{struct type must be non-empty}}
+  coredsl.register local @NESTED_EMPTY[4] : !hw.struct<x: ui32, e: !hw.struct<>>
+}

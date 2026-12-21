@@ -18,6 +18,10 @@ using namespace mlir;
 using namespace mlir::shortnail;
 using namespace circt;
 
+// prefix to prepend to the exploded state elements
+// an index will be appended to the prefix to avoid name conflicts
+#define PREFIX "EXPLODED"
+
 namespace {
 
 // The callbacks are called with a string that consists of the register name,
@@ -66,47 +70,89 @@ void traverseStructReg(StringRef regName, hw::StructType type,
                            structMemberEntryAction, structMemberExitAction);
 }
 
-struct StructExploderPattern : public OpConversionPattern<coredsl::RegisterOp> {
-  llvm::StringMap<hw::StructType> &symNameToType;
-  llvm::StringMap<unsigned> &symNameToMaxIndexWidth;
-
-  StructExploderPattern(MLIRContext *ctx,
-                        llvm::StringMap<hw::StructType> &structTypes,
-                        llvm::StringMap<unsigned> &symNameToMaxIndexWidth)
-      : OpConversionPattern<coredsl::RegisterOp>(ctx),
-        symNameToType{structTypes},
-        symNameToMaxIndexWidth{symNameToMaxIndexWidth} {}
-
-  LogicalResult
-  matchAndRewrite(coredsl::RegisterOp op, OpAdaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    if (auto structType = llvm::dyn_cast<hw::StructType>(op.getRegType())) {
-      auto numElements = op.getNumElementsAttr();
-      StringRef name = op.getName();
-      rewriter.setInsertionPointAfter(op);
-      Location loc = op.getLoc();
-      traverseStructReg(
-          name, structType,
-          [&rewriter, &loc, &op, &numElements](StringRef newRegName,
-                                               StringAttr fieldName,
-                                               IntegerType fieldType) {
-            auto ctx = rewriter.getContext();
-            StringAttr symbolName = StringAttr::get(ctx, newRegName);
-            coredsl::RegisterOp::create(rewriter, loc, {}, symbolName,
-                                        op.getIsConst(), op.getIsVolatile(),
-                                        numElements, {}, fieldType,
-                                        op.getAccessMode());
-          });
-      symNameToType.insert(std::make_pair(op.getSymName(), structType));
-      symNameToMaxIndexWidth.insert(
-          std::make_pair(op.getSymName(), op.getMaxIndexWidth()));
-      op.getMaxIndexWidth();
-      rewriter.eraseOp(op);
-      return LogicalResult::success();
-    }
-    return LogicalResult::failure();
-  }
+// Everything the get / set rewrites need to know about an exploded register or
+// alias, as the original op no longer exists at that point
+struct ExplodedState {
+  hw::StructType type;
+  unsigned maxIndexWidth;
+  // Symbols of the scalar replacements, in the order of traverseStructReg
+  SmallVector<StringAttr> fieldSymbols;
 };
+using ExplodedStateMap = llvm::StringMap<ExplodedState>;
+
+// Replaces all struct registers, and the aliases that reference them, by one
+// scalar register / alias per struct member
+static void explodeStateElements(coredsl::ISAXOp isax,
+                                 ExplodedStateMap &explodedStates) {
+  // Different members may be flattened to the same name, e.g. `a.b` and `a_b`,
+  // and other symbols may already use the name. Hence, every new symbol gets
+  // its own index.
+  unsigned symbolCtr = 0;
+  auto getUniqueSymbol = [&](StringRef name) {
+    StringAttr symbol;
+    do {
+      symbol = StringAttr::get(isax.getContext(),
+                               Twine(PREFIX) + Twine(symbolCtr++) + "_" + name);
+    } while (SymbolTable::lookupSymbolIn(isax, symbol));
+    return symbol;
+  };
+
+  for (auto reg :
+       llvm::make_early_inc_range(isax.getOps<coredsl::RegisterOp>())) {
+    auto structType = dyn_cast<hw::StructType>(reg.getRegType());
+    if (!structType) {
+      continue;
+    }
+    ExplodedState state{structType, reg.getMaxIndexWidth(), {}};
+    OpBuilder b(reg);
+    traverseStructReg(
+        reg.getSymName(), structType,
+        [&](StringRef newRegName, StringAttr, IntegerType fieldType) {
+          StringAttr symbol = getUniqueSymbol(newRegName);
+          auto newReg = coredsl::RegisterOp::create(
+              b, reg.getLoc(), {}, symbol, reg.getIsConst(),
+              reg.getIsVolatile(), reg.getNumElementsAttr(), {}, fieldType,
+              reg.getAccessMode());
+          newReg->setDiscardableAttrs(reg->getDiscardableAttrDictionary());
+          state.fieldSymbols.push_back(symbol);
+        });
+    explodedStates.try_emplace(reg.getSymName(), std::move(state));
+  }
+
+  // The struct registers must still exist here to query the alias properties
+  for (auto alias :
+       llvm::make_early_inc_range(isax.getOps<coredsl::AliasOp>())) {
+    auto found = explodedStates.find(alias.getRef());
+    if (found == explodedStates.end()) {
+      continue;
+    }
+    ExplodedState state{
+        found->second.type, alias.getMemInfo()->maxIdxWidth, {}};
+    OpBuilder b(alias);
+    size_t fieldIdx = 0;
+    traverseStructReg(
+        alias.getSymName(), state.type,
+        [&](StringRef newAliasName, StringAttr, IntegerType) {
+          StringAttr symbol = getUniqueSymbol(newAliasName);
+          auto newAlias = coredsl::AliasOp::create(
+              b, alias.getLoc(), symbol,
+              FlatSymbolRefAttr::get(found->second.fieldSymbols[fieldIdx++]),
+              alias.getIsConstAttr(), alias.getIsVolatileAttr(),
+              alias.getFromAttr(), alias.getToAttr());
+          newAlias->setDiscardableAttrs(alias->getDiscardableAttrDictionary());
+          state.fieldSymbols.push_back(symbol);
+        });
+    explodedStates.try_emplace(alias.getSymName(), std::move(state));
+    alias.erase();
+  }
+
+  for (auto reg :
+       llvm::make_early_inc_range(isax.getOps<coredsl::RegisterOp>())) {
+    if (explodedStates.contains(reg.getSymName())) {
+      reg.erase();
+    }
+  }
+}
 
 static IntegerType getMinIntegerType(MLIRContext *ctx, int64_t value) {
   auto signedness = IntegerType::Unsigned;
@@ -161,14 +207,11 @@ static Value concatenateValues(ConversionPatternRewriter &rewriter,
 }
 
 struct StructRewriteSetOps : public OpConversionPattern<coredsl::SetOp> {
-  const llvm::StringMap<hw::StructType> &symNameToType;
-  const llvm::StringMap<unsigned> &symNameToMaxIndexWidth;
+  const ExplodedStateMap &explodedStates;
 
-  StructRewriteSetOps(MLIRContext *ctx,
-                      llvm::StringMap<hw::StructType> &structTypes,
-                      llvm::StringMap<unsigned> &symNameToMaxIndexWidth)
-      : OpConversionPattern<coredsl::SetOp>(ctx), symNameToType{structTypes},
-        symNameToMaxIndexWidth{symNameToMaxIndexWidth} {}
+  StructRewriteSetOps(MLIRContext *ctx, const ExplodedStateMap &explodedStates)
+      : OpConversionPattern<coredsl::SetOp>(ctx),
+        explodedStates{explodedStates} {}
 
   LogicalResult
   matchAndRewrite(coredsl::SetOp op, OpAdaptor,
@@ -180,9 +223,10 @@ struct StructRewriteSetOps : public OpConversionPattern<coredsl::SetOp> {
     auto loc = op.getLoc();
     // Check if the symbol is one of the removed ones
     StringRef symbolName = op.getSym();
-    auto found = symNameToType.find(symbolName);
-    if (found != symNameToType.end()) {
-      auto structType = found->second;
+    auto found = explodedStates.find(symbolName);
+    if (found != explodedStates.end()) {
+      auto structType = found->second.type;
+      ArrayRef<StringAttr> fieldSymbols = found->second.fieldSymbols;
       if (to != nullptr) {
         // Handle ranged access: Because the input value is an integer of size
         // range-size * struct-size, we need to extract the relevant values
@@ -191,18 +235,18 @@ struct StructRewriteSetOps : public OpConversionPattern<coredsl::SetOp> {
         auto idxType = IndexType::get(ctx);
         const size_t numElements = std::abs(to.getInt() - from.getInt()) + 1;
         size_t currBitPos = numElements * *structType.getBitWidth();
-        const unsigned maxIndexWidth =
-            symNameToMaxIndexWidth.find(symbolName)->second;
+        const unsigned maxIndexWidth = found->second.maxIndexWidth;
         const int64_t step = from.getInt() <= to.getInt() ? 1 : -1;
         const int64_t end = to.getInt() + step;
         for (int64_t i = from.getInt(); i != end; i += step) {
           auto idxVal =
               emitTruncatedOffset(rewriter, ctx, base, i, maxIndexWidth, loc);
+          size_t fieldIdx = 0;
           traverseStructReg(
               symbolName, structType,
-              [&rewriter, &currBitPos, &loc, &value, &idxVal, idxType,
-               ctx](StringRef newRegName, StringAttr fieldName,
-                    IntegerType type) {
+              [&rewriter, &fieldSymbols, &fieldIdx, &currBitPos, &loc, &value,
+               &idxVal, idxType,
+               ctx](StringRef, StringAttr fieldName, IntegerType type) {
                 currBitPos -= type.getWidth();
                 const size_t bitsBegin = currBitPos;
                 const size_t bitsEnd = currBitPos + type.getWidth() - 1;
@@ -222,21 +266,23 @@ struct StructRewriteSetOps : public OpConversionPattern<coredsl::SetOp> {
                                                          valueToWrite);
                 }
                 coredsl::SetOp::create(rewriter, loc, idxVal, nullptr, nullptr,
-                                       newRegName, valueToWrite);
+                                       fieldSymbols[fieldIdx++], valueToWrite);
               });
         }
       } else {
         // Single element access: Extract the struct members and set the
         // exploded scalar registers
         SmallVector<Value> valueStack{op.getValue()};
+        size_t fieldIdx = 0;
         traverseStructReg(
             symbolName, structType,
-            [&rewriter, &valueStack, &loc, &base, &from, &to](
-                StringRef newRegName, StringAttr fieldName, IntegerType type) {
+            [&rewriter, &fieldSymbols, &fieldIdx, &valueStack, &loc, &base,
+             &from, &to](StringRef, StringAttr fieldName, IntegerType type) {
               auto writtenValue = valueStack.back();
               auto extractOp = hw::StructExtractOp::create(
                   rewriter, loc, writtenValue, fieldName);
-              coredsl::SetOp::create(rewriter, loc, base, from, to, newRegName,
+              coredsl::SetOp::create(rewriter, loc, base, from, to,
+                                     fieldSymbols[fieldIdx++],
                                      extractOp->getResult(0));
             },
             [&rewriter, &valueStack, &loc](hw::StructType type,
@@ -260,14 +306,11 @@ struct StructRewriteSetOps : public OpConversionPattern<coredsl::SetOp> {
 };
 
 struct StructRewriteGetOps : public OpConversionPattern<coredsl::GetOp> {
-  const llvm::StringMap<hw::StructType> &symNameToType;
-  const llvm::StringMap<unsigned> &symNameToMaxIndexWidth;
+  const ExplodedStateMap &explodedStates;
 
-  StructRewriteGetOps(MLIRContext *ctx,
-                      llvm::StringMap<hw::StructType> &structTypes,
-                      llvm::StringMap<unsigned> &symNameToMaxIndexWidth)
-      : OpConversionPattern<coredsl::GetOp>(ctx), symNameToType{structTypes},
-        symNameToMaxIndexWidth{symNameToMaxIndexWidth} {}
+  StructRewriteGetOps(MLIRContext *ctx, const ExplodedStateMap &explodedStates)
+      : OpConversionPattern<coredsl::GetOp>(ctx),
+        explodedStates{explodedStates} {}
 
   LogicalResult
   matchAndRewrite(coredsl::GetOp op, OpAdaptor,
@@ -275,9 +318,10 @@ struct StructRewriteGetOps : public OpConversionPattern<coredsl::GetOp> {
     MLIRContext *ctx = getContext();
     auto type = op.getResult().getType();
     // Check if sym is one of the exploded structs
-    auto found = symNameToType.find(op.getSym());
-    if (found != symNameToType.end()) {
-      auto structType = found->second;
+    auto found = explodedStates.find(op.getSym());
+    if (found != explodedStates.end()) {
+      auto structType = found->second.type;
+      ArrayRef<StringAttr> fieldSymbols = found->second.fieldSymbols;
       StringRef symbolName = op.getSym();
 
       auto base = op.getBase();
@@ -291,22 +335,23 @@ struct StructRewriteGetOps : public OpConversionPattern<coredsl::GetOp> {
         // concatenate them using comb.concat
         assert(from);
         SmallVector<Value> toConcatenate;
-        const unsigned maxIndexWidth =
-            symNameToMaxIndexWidth.find(symbolName)->second;
+        const unsigned maxIndexWidth = found->second.maxIndexWidth;
         const int64_t step = from.getInt() <= to.getInt() ? 1 : -1;
         const int64_t end = to.getInt() + step;
         for (int64_t i = from.getInt(); i != end; i += step) {
           auto newBase =
               emitTruncatedOffset(rewriter, ctx, base, i, maxIndexWidth, loc);
-          traverseStructReg(
-              symbolName, structType,
-              [&rewriter, &loc, &newBase, &toConcatenate](StringRef newRegName,
-                                                          StringAttr fieldName,
-                                                          IntegerType type) {
-                auto gotValue = coredsl::GetOp::create(
-                    rewriter, loc, type, newBase, nullptr, nullptr, newRegName);
-                toConcatenate.push_back(gotValue);
-              });
+          size_t fieldIdx = 0;
+          traverseStructReg(symbolName, structType,
+                            [&rewriter, &fieldSymbols, &fieldIdx, &loc,
+                             &newBase,
+                             &toConcatenate](StringRef, StringAttr fieldName,
+                                             IntegerType type) {
+                              auto gotValue = coredsl::GetOp::create(
+                                  rewriter, loc, type, newBase, nullptr,
+                                  nullptr, fieldSymbols[fieldIdx++]);
+                              toConcatenate.push_back(gotValue);
+                            });
         }
         replacement = concatenateValues(rewriter, loc, toConcatenate);
       } else {
@@ -316,12 +361,14 @@ struct StructRewriteGetOps : public OpConversionPattern<coredsl::GetOp> {
         // Stores the indices in structMembers from which a nested struct's
         // members begin, so they can be bundled into an intermediate struct
         SmallVector<size_t> structBeginIndices = {};
+        size_t fieldIdx = 0;
         traverseStructReg(
             symbolName, structType,
-            [&rewriter, &loc, &structMembers, &base, &from, &to](
-                StringRef newRegName, StringAttr fieldName, IntegerType type) {
-              auto gotValue = coredsl::GetOp::create(rewriter, loc, type, base,
-                                                     from, to, newRegName);
+            [&rewriter, &fieldSymbols, &fieldIdx, &loc, &structMembers, &base,
+             &from, &to](StringRef, StringAttr fieldName, IntegerType type) {
+              auto gotValue =
+                  coredsl::GetOp::create(rewriter, loc, type, base, from, to,
+                                         fieldSymbols[fieldIdx++]);
               structMembers.push_back(gotValue.getResult());
             },
             [&structBeginIndices, &structMembers](hw::StructType, StringAttr) {
@@ -357,33 +404,23 @@ struct CoreDSLExplodeStructRegisters
   void runOnOperation() override {
     coredsl::ISAXOp isax = getOperation();
     auto &ctx = getContext();
-    RewritePatternSet patterns{&ctx};
-    // Because we are deleting the register ops when exploding the registers,
-    // we need to retain the struct type and the max index width for the passes
-    // that handle the get / set ops
-    llvm::StringMap<hw::StructType> symNameToType;
-    llvm::StringMap<unsigned> symNameToMaxIndexWidth;
-    patterns.insert<StructExploderPattern>(&ctx, symNameToType,
-                                           symNameToMaxIndexWidth);
+    ExplodedStateMap explodedStates;
+    explodeStateElements(isax, explodedStates);
+
     ConversionTarget target{ctx};
     target.addLegalDialect<hwarith::HWArithDialect, comb::CombDialect,
                            hw::HWDialect, coredsl::CoreDSLDialect>();
-    target.addDynamicallyLegalOp<coredsl::RegisterOp>(
-        [](coredsl::RegisterOp op) { return op.getElementType().isInteger(); });
-    if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
-      return signalPassFailure();
-    }
-    patterns.clear();
     target.addDynamicallyLegalOp<coredsl::GetOp>(
-        [&symNameToType](coredsl::GetOp op) {
-          return symNameToType.find(op.getSym()) == symNameToType.end();
+        [&explodedStates](coredsl::GetOp op) {
+          return !explodedStates.contains(op.getSym());
         });
     target.addDynamicallyLegalOp<coredsl::SetOp>(
-        [&symNameToType](coredsl::SetOp op) {
-          return symNameToType.find(op.getSym()) == symNameToType.end();
+        [&explodedStates](coredsl::SetOp op) {
+          return !explodedStates.contains(op.getSym());
         });
-    patterns.insert<StructRewriteGetOps, StructRewriteSetOps>(
-        &ctx, symNameToType, symNameToMaxIndexWidth);
+    RewritePatternSet patterns{&ctx};
+    patterns.insert<StructRewriteGetOps, StructRewriteSetOps>(&ctx,
+                                                              explodedStates);
 
     if (failed(applyPartialConversion(isax, target, std::move(patterns)))) {
       return signalPassFailure();
