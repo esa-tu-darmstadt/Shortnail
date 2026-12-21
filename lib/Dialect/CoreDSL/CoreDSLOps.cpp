@@ -16,6 +16,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpImplementation.h"
 
 using namespace circt::hwarith;
@@ -856,11 +857,11 @@ LogicalResult GetOp::canonicalize(GetOp op, PatternRewriter &rewriter) {
   // Perform constant propagation, replace by a constant if feasible!
   int64_t initIdx = 0;
   if (auto accessIdx = op.getBase()) {
-    auto constIdx = accessIdx.getDefiningOp<ConstantOp>();
-    if (!constIdx)
+    APInt constIdx;
+    if (!matchPattern(accessIdx, m_ConstantInt(&constIdx)))
       return failure();
 
-    initIdx = constIdx.getRawValue().getZExtValue();
+    initIdx = constIdx.getZExtValue();
   }
 
   // For now we only handle single element constant accesses
