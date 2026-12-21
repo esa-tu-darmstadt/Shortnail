@@ -26,7 +26,7 @@ target_link_libraries(shortnail-opt
 
     ShortnailAnalyzeISAX
     ShortnailCoreDSL
-    ShortnailCoreDSLExplodeStructRegisters
+    ShortnailCoreDSLExplodeStructs
     ShortnailCoreDSLLegalizeCF
     ShortnailCoreDSLToPy
     ShortnailMergeISAX

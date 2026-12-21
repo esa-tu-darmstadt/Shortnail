@@ -1,5 +1,6 @@
-add_shortnail_library(ShortnailCoreDSLExplodeStructRegisters
+add_shortnail_library(ShortnailCoreDSLExplodeStructs
     CoreDSLExplodeStructRegisters.cpp
+    StructUtils.cpp
 
     DEPENDS
     MLIRConversionPassIncGen

@@ -1,3 +1,5 @@
+#include "StructUtils.h"
+
 #include "shortnail/Conversion/Passes.h"
 #include "shortnail/Dialect/CoreDSL/CoreDSLOps.h"
 
@@ -121,35 +123,6 @@ static SmallVector<IntegerAttr> getRangeOffsets(AccessOp op) {
   return offsets;
 }
 
-// Bundles the scalars into a struct, and removes them from `scalars`
-static Value buildStruct(OpBuilder &b, Location loc, hw::StructType type,
-                         ArrayRef<Value> &scalars) {
-  SmallVector<Value> members;
-  for (const hw::StructType::FieldInfo &member : type.getElements()) {
-    if (auto nested = dyn_cast<hw::StructType>(member.type)) {
-      members.push_back(buildStruct(b, loc, nested, scalars));
-    } else {
-      members.push_back(scalars.consume_front());
-    }
-  }
-  return hw::StructCreateOp::create(b, loc, type, members);
-}
-
-// Appends all scalars contained in the struct (or scalar) `value`
-static void flattenStruct(OpBuilder &b, Location loc, Value value,
-                          SmallVectorImpl<Value> &scalars) {
-  auto type = dyn_cast<hw::StructType>(value.getType());
-  if (!type) {
-    scalars.push_back(value);
-    return;
-  }
-  for (const hw::StructType::FieldInfo &member : type.getElements()) {
-    flattenStruct(b, loc,
-                  hw::StructExtractOp::create(b, loc, value, member.name),
-                  scalars);
-  }
-}
-
 static void rewriteGet(coredsl::GetOp op, ArrayRef<ExplodedField> fields) {
   OpBuilder b(op);
   Location loc = op.getLoc();
@@ -167,9 +140,8 @@ static void rewriteGet(coredsl::GetOp op, ArrayRef<ExplodedField> fields) {
   Value replacement;
   if (op.hasSingleIdxAccess()) {
     readElement(op.getFromAttr());
-    ArrayRef<Value> remaining = scalars;
     replacement = buildStruct(
-        b, loc, cast<hw::StructType>(op.getResult().getType()), remaining);
+        b, loc, cast<hw::StructType>(op.getResult().getType()), scalars);
   } else {
     // Ranged accesses return the concatenated bits instead of a struct
     for (IntegerAttr offset : getRangeOffsets(op)) {

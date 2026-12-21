@@ -68,7 +68,7 @@ Shortnail expects to parse a valid, textual MLIR file. We refer the reader to th
 ### Types
 Shortnail relies on the [MLIR standard](https://mlir.llvm.org/docs/Dialects/Builtin/#integertype) unsigned and signed types, e.g. `ui32` or `si17`. Unfortunately, these types cannot be used in conjunction with the upstream `scf` dialect, hence a conversion to a signless type (e.g. `i1`) is necessary in some situations.
 
-Structs use CIRCT's `!hw.struct` type, e.g. `!hw.struct<x: ui32, y: si8>`. They must not be empty, and may only contain unsigned and signed integers, and other structs.
+Structs use CIRCT's `!hw.struct` type, e.g. `!hw.struct<x: ui32, y: si8>`. The members of struct registers must be unsigned or signed integers, or other non-empty structs.
 
 ### ISAX structure
 
