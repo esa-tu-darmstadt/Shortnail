@@ -9,6 +9,10 @@ add_shortnail_dialect_library(ShortnailCoreDSL
     MLIRCoreDSLInterfacesIncGen
 
     LINK_LIBS PUBLIC
+    MLIRArithDialect
     MLIRIR
     MLIRInferTypeOpInterface
+
+    CIRCTHW
+    CIRCTHWArith
 )

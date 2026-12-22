@@ -74,6 +74,36 @@ def CoreDSLLegalizeCF : Pass<"coredsl-legalize-cf", "::mlir::coredsl::ISAXOp"> {
   ];
 }
 
+def CoreDSLExplodeStructRegisters : Pass<"coredsl-explode-struct-registers", "::mlir::coredsl::ISAXOp"> {
+  let summary = "Divide struct registers into multiple scalar registers";
+  let description = [{
+    Replaces every `coredsl.register` with a struct type by one scalar register
+    per (nested) struct member. Aliases of struct registers are divided in the
+    same way.
+
+    The new symbols are named "EXPLODED{N}_{REG}_{MEMBER}", or
+    "EXPLODED{N}_{ALIAS}_{MEMBER}" for aliases, where N is an index that is
+    unique per new symbol to avoid name collisions. The names of nested members
+    are joined with "_".
+
+    Accesses to a single element are rewritten to one access per member,
+    combined with `hw.struct_create` and `hw.struct_extract`. Accesses to a
+    range of elements use an unsigned integer instead of structs, so they are
+    combined with `coredsl.concat` and `coredsl.bitextract`. The first member of
+    each struct is located in the most significant bits.
+
+    Passes that lower registers, such as `-coredsl-to-python`, only support
+    scalar registers. Hence, this pass must run before them. Note that it only
+    removes struct registers, not struct values: `hw.struct_create` and
+    `hw.struct_extract` remain until canonicalization folds them, which is not
+    possible for struct values that pass through control flow, e.g. `scf.if`.
+  }];
+  let dependentDialects = [
+    "::mlir::coredsl::CoreDSLDialect",
+    "::circt::hw::HWDialect",
+  ];
+}
+
 def AnalyzeISAX : Pass<"analyze-isax", "mlir::ModuleOp"> {
   let summary = "Analyze CoreDSL ISAX MLIR and output structured YAML";
   let description = [{

@@ -15,6 +15,31 @@ The YAML is consumed by the Python patch generator (gen_patches.py).
 -output : Output path for the YAML analysis file
 ```
 
+### `-coredsl-explode-struct-registers`
+
+_Divide struct registers into multiple scalar registers_
+
+Replaces every `coredsl.register` with a struct type by one scalar register
+per (nested) struct member. Aliases of struct registers are divided in the
+same way.
+
+The new symbols are named "EXPLODED{N}_{REG}_{MEMBER}", or
+"EXPLODED{N}_{ALIAS}_{MEMBER}" for aliases, where N is an index that is
+unique per new symbol to avoid name collisions. The names of nested members
+are joined with "_".
+
+Accesses to a single element are rewritten to one access per member,
+combined with `hw.struct_create` and `hw.struct_extract`. Accesses to a
+range of elements use an unsigned integer instead of structs, so they are
+combined with `coredsl.concat` and `coredsl.bitextract`. The first member of
+each struct is located in the most significant bits.
+
+Passes that lower registers, such as `-coredsl-to-python`, only support
+scalar registers. Hence, this pass must run before them. Note that it only
+removes struct registers, not struct values: `hw.struct_create` and
+`hw.struct_extract` remain until canonicalization folds them, which is not
+possible for struct values that pass through control flow, e.g. `scf.if`.
+
 ### `-coredsl-legalize-cf`
 
 _Legalize cf operations by converting them to scf_

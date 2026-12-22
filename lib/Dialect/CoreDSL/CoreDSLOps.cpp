@@ -10,14 +10,17 @@
 #include "shortnail/Dialect/CoreDSL/CoreDSLDialect.h"
 #include "shortnail/Dialect/CoreDSL/CoreDSLDirectives.h"
 
+#include "circt/Dialect/HW/HWTypes.h"
 #include "circt/Dialect/HWArith/HWArithOps.h"
 #include "circt/Dialect/HWArith/HWArithTypes.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpImplementation.h"
 
 using namespace circt::hwarith;
+using namespace circt;
 
 namespace mlir {
 namespace coredsl {
@@ -384,9 +387,7 @@ unsigned AddressSpaceOp::getMinIndexWidth() {
   // TODO restrict to the address width?
   // return getAddrType()->getIntOrFloatBitWidth();
 }
-IntegerType AddressSpaceOp::getElementType() {
-  return cast<IntegerType>(getResType());
-}
+Type AddressSpaceOp::getElementType() { return getResType(); }
 
 //===----------------------------------------------------------------------===//
 // RegisterOp
@@ -425,8 +426,18 @@ unsigned RegisterOp::getMaxIndexWidth() {
   return llvm::Log2_64_Ceil(getSize());
 }
 unsigned RegisterOp::getMinIndexWidth() { return 0; }
-IntegerType RegisterOp::getElementType() {
-  return cast<IntegerType>(getRegType());
+Type RegisterOp::getElementType() { return getRegType(); }
+
+// Struct registers are split into one register per (nested) struct member.
+// Hence, all members must be valid register types, and there must be at least
+// one.
+static bool isValidRegisterStruct(hw::StructType type) {
+  return !type.getElements().empty() &&
+         llvm::all_of(type.getElements(), [](const auto &member) {
+           auto nested = dyn_cast<hw::StructType>(member.type);
+           return nested ? isValidRegisterStruct(nested)
+                         : isHWArithIntegerType(member.type);
+         });
 }
 
 LogicalResult RegisterOp::verify() {
@@ -435,9 +446,19 @@ LogicalResult RegisterOp::verify() {
     return emitError("register fields of size 0 are invalid");
   }
 
-  if (!isHWArithIntegerType(getRegType())) {
+  if (auto structType = dyn_cast<hw::StructType>(getRegType())) {
+    if (!isValidRegisterStruct(structType)) {
+      return emitError(
+          "struct type must be non-empty and only contain other non-empty "
+          "struct types or arbitrary precision integers with signedness "
+          "semantics");
+    }
+    if (isShimed()) {
+      return emitError("struct types are only allowed for local registers");
+    }
+  } else if (!isHWArithIntegerType(getRegType())) {
     return emitError("register type must be an arbitrary precision integer "
-                     "with signedness semantics");
+                     "with signedness semantics, or a struct type");
   }
 
   // Initializer checks
@@ -485,9 +506,11 @@ static ParseResult parseInitializer(OpAsmParser &parser, ElementsAttr &attr,
   Type regType;
   if (failed(parser.parseOptionalEqual())) {
     // No initializer, but we still need a type!
-    auto res = parser.parseColonType(regType);
+    if (failed(parser.parseColonType(regType))) {
+      return failure();
+    }
     regTypeAttr = TypeAttr::get(regType);
-    return res;
+    return success();
   }
 
   auto valuesLoc = parser.getCurrentLocation();
@@ -504,8 +527,13 @@ static ParseResult parseInitializer(OpAsmParser &parser, ElementsAttr &attr,
   if ((succeeded(parseInt()) || succeeded(parser.parseCommaSeparatedList(
                                     AsmParser::Delimiter::Square, parseInt))) &&
       succeeded(parser.parseColonType(regType))) {
-    unsigned targetWidth = regType.getIntOrFloatBitWidth();
-    bool isSigned = cast<IntegerType>(regType).isSigned();
+    auto intType = dyn_cast<IntegerType>(regType);
+    if (!intType) {
+      return parser.emitError(
+          valuesLoc, "initializers are only supported for integer registers");
+    }
+    unsigned targetWidth = intType.getWidth();
+    bool isSigned = intType.isSigned();
 
     // Validate ranges and resize APInts to match register type bitwidth
     for (auto &v : values) {
@@ -714,10 +742,16 @@ template <typename AccessOpTy>
 static LogicalResult checkAccess(AccessOpTy op, Type requiredType) {
   if (auto info = op.getMemInfo()) {
     // Calculate the expected type: element type width * access width while
-    // keeping the signedness
-    Type expectedType = IntegerType::get(
-        op.getContext(), info->elementType.getWidth() * op.getAccessWidth(),
-        info->elementType.getSignedness());
+    // keeping the signedness. Ranged accesses of structs use the unsigned
+    // concatenation of all members instead.
+    Type expectedType = info->elementType;
+    if (op.getAccessWidth() != 1) {
+      auto intType = dyn_cast<IntegerType>(info->elementType);
+      expectedType = IntegerType::get(
+          op.getContext(),
+          hw::getBitWidth(info->elementType) * op.getAccessWidth(),
+          intType ? intType.getSignedness() : IntegerType::Unsigned);
+    }
     if (expectedType != requiredType) {
       return op.emitError("type mismatch, referencing storage of type ")
              << info->elementType << " with access width of "
@@ -823,12 +857,11 @@ LogicalResult GetOp::canonicalize(GetOp op, PatternRewriter &rewriter) {
   // Perform constant propagation, replace by a constant if feasible!
   int64_t initIdx = 0;
   if (auto accessIdx = op.getBase()) {
-    auto *defOp = accessIdx.getDefiningOp();
-    if (!defOp || !defOp->hasTrait<OpTrait::ConstantLike>())
+    APInt constIdx;
+    if (!matchPattern(accessIdx, m_ConstantInt(&constIdx)))
       return failure();
 
-    assert(isa<ConstantOp>(defOp));
-    initIdx = cast<ConstantOp>(defOp).getRawValue().getZExtValue();
+    initIdx = constIdx.getZExtValue();
   }
 
   // For now we only handle single element constant accesses

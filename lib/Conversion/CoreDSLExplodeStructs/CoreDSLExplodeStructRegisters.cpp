@@ -1,0 +1,224 @@
+#include "StructUtils.h"
+
+#include "shortnail/Conversion/Passes.h"
+#include "shortnail/Dialect/CoreDSL/CoreDSLOps.h"
+
+#include "circt/Dialect/HW/HWOps.h"
+#include "circt/Dialect/HW/HWTypes.h"
+
+namespace mlir {
+namespace shortnail {
+#define GEN_PASS_DEF_COREDSLEXPLODESTRUCTREGISTERS
+#include "shortnail/Conversion/Passes.h.inc"
+} // namespace shortnail
+} // namespace mlir
+
+using namespace mlir;
+using namespace mlir::shortnail;
+using namespace circt;
+
+// prefix to prepend to the exploded state elements
+// an index will be appended to the prefix to avoid name conflicts
+#define PREFIX "EXPLODED"
+
+namespace {
+
+// The scalar register / alias that replaces one (nested) struct member
+struct ExplodedField {
+  StringAttr symbol;
+  // The names of all enclosing members and the member itself, e.g. "_a_b"
+  std::string path;
+  IntegerType type;
+};
+
+// Maps the symbols of exploded registers and aliases to their replacements, in
+// declaration order of the struct members
+using ExplodedFieldsMap = llvm::StringMap<SmallVector<ExplodedField>>;
+
+} // namespace
+
+// Appends all scalars in the struct, in declaration order. The symbols are not
+// set yet.
+static void collectFields(hw::StructType type, const Twine &path,
+                          SmallVectorImpl<ExplodedField> &fields) {
+  for (const hw::StructType::FieldInfo &member : type.getElements()) {
+    StringRef memberName = member.name.getValue();
+    if (auto nested = dyn_cast<hw::StructType>(member.type)) {
+      collectFields(nested, path + "_" + memberName, fields);
+    } else {
+      fields.push_back({/*symbol=*/nullptr, (path + "_" + memberName).str(),
+                        cast<IntegerType>(member.type)});
+    }
+  }
+}
+
+// Replaces all struct registers, and the aliases that reference them, by one
+// scalar register / alias per struct member
+static ExplodedFieldsMap explodeStateElements(coredsl::ISAXOp isax) {
+  ExplodedFieldsMap explodedFields;
+
+  // Different members may be flattened to the same name, e.g. `a.b` and `a_b`,
+  // and other symbols may already use the name. Hence, every new symbol gets
+  // its own index.
+  unsigned symbolCtr = 0;
+  auto getUniqueSymbol = [&](const Twine &name) {
+    StringAttr symbol;
+    do {
+      symbol = StringAttr::get(isax.getContext(),
+                               Twine(PREFIX) + Twine(symbolCtr++) + "_" + name);
+    } while (SymbolTable::lookupSymbolIn(isax, symbol));
+    return symbol;
+  };
+
+  for (auto reg :
+       llvm::make_early_inc_range(isax.getOps<coredsl::RegisterOp>())) {
+    auto structType = dyn_cast<hw::StructType>(reg.getRegType());
+    if (!structType) {
+      continue;
+    }
+    OpBuilder b(reg);
+    auto &fields = explodedFields[reg.getSymName()];
+    collectFields(structType, /*path=*/"", fields);
+    for (ExplodedField &field : fields) {
+      field.symbol = getUniqueSymbol(reg.getSymName() + field.path);
+      auto newReg = cast<coredsl::RegisterOp>(b.clone(*reg));
+      newReg.setSymNameAttr(field.symbol);
+      newReg.setRegType(field.type);
+    }
+    reg.erase();
+  }
+
+  // Aliases always reference a register or address space, never another alias
+  for (auto alias :
+       llvm::make_early_inc_range(isax.getOps<coredsl::AliasOp>())) {
+    auto found = explodedFields.find(alias.getRef());
+    if (found == explodedFields.end()) {
+      continue;
+    }
+    OpBuilder b(alias);
+    SmallVector<ExplodedField> fields = found->second;
+    for (ExplodedField &field : fields) {
+      auto newAlias = cast<coredsl::AliasOp>(b.clone(*alias));
+      newAlias.setRef(field.symbol);
+      field.symbol = getUniqueSymbol(alias.getSymName() + field.path);
+      newAlias.setSymNameAttr(field.symbol);
+    }
+    explodedFields[alias.getSymName()] = std::move(fields);
+    alias.erase();
+  }
+  return explodedFields;
+}
+
+// Returns the offsets of a ranged access, starting with the one whose element
+// is located in the most significant bits
+template <typename AccessOp>
+static SmallVector<IntegerAttr> getRangeOffsets(AccessOp op) {
+  const int64_t from = op.getFromAttr().getInt();
+  const int64_t step = op.reversedAccessOrder() ? 1 : -1;
+  Builder b(op.getContext());
+  SmallVector<IntegerAttr> offsets;
+  for (int64_t i = 0, end = op.getAccessWidth(); i < end; ++i) {
+    offsets.push_back(b.getIndexAttr(from + i * step));
+  }
+  return offsets;
+}
+
+static void rewriteGet(coredsl::GetOp op, ArrayRef<ExplodedField> fields) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  SmallVector<Value> scalars;
+  auto readElement = [&](IntegerAttr offset) {
+    for (const ExplodedField &field : fields) {
+      auto newGet =
+          coredsl::GetOp::create(b, loc, field.type, op.getBase(), offset,
+                                 /*to=*/nullptr, field.symbol);
+      newGet->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+      scalars.push_back(newGet);
+    }
+  };
+
+  Value replacement;
+  if (op.hasSingleIdxAccess()) {
+    readElement(op.getFromAttr());
+    replacement = buildStruct(
+        b, loc, cast<hw::StructType>(op.getResult().getType()), scalars);
+  } else {
+    // Ranged accesses return the concatenated bits instead of a struct
+    for (IntegerAttr offset : getRangeOffsets(op)) {
+      readElement(offset);
+    }
+    replacement = scalars.front();
+    for (Value scalar : llvm::drop_begin(scalars)) {
+      replacement = coredsl::ConcatOp::create(b, loc, replacement, scalar);
+    }
+  }
+  op.getResult().replaceAllUsesWith(replacement);
+  op.erase();
+}
+
+static void rewriteSet(coredsl::SetOp op, ArrayRef<ExplodedField> fields) {
+  OpBuilder b(op);
+  Location loc = op.getLoc();
+  Value value = op.getValue();
+  auto writeScalar = [&](const ExplodedField &field, IntegerAttr offset,
+                         Value scalar) {
+    auto newSet = coredsl::SetOp::create(b, loc, op.getBase(), offset,
+                                         /*to=*/nullptr, field.symbol, scalar);
+    newSet->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+  };
+
+  if (op.hasSingleIdxAccess()) {
+    SmallVector<Value> scalars;
+    flattenStruct(b, loc, value, scalars);
+    for (auto [field, scalar] : llvm::zip_equal(fields, scalars)) {
+      writeScalar(field, op.getFromAttr(), scalar);
+    }
+  } else {
+    // Ranged accesses take the concatenated bits instead of a struct
+    unsigned bitPos = value.getType().getIntOrFloatBitWidth();
+    for (IntegerAttr offset : getRangeOffsets(op)) {
+      for (const ExplodedField &field : fields) {
+        const unsigned width = field.type.getWidth();
+        bitPos -= width;
+        Value scalar = coredsl::BitExtractOp::create(
+            b, loc, b.getIntegerType(width, /*isSigned=*/false),
+            /*base=*/nullptr, b.getIndexAttr(bitPos + width - 1),
+            b.getIndexAttr(bitPos), value);
+        if (field.type.isSigned()) {
+          scalar = coredsl::CastOp::create(b, loc, field.type, scalar);
+        }
+        writeScalar(field, offset, scalar);
+      }
+    }
+  }
+  op.erase();
+}
+
+namespace {
+
+struct CoreDSLExplodeStructRegisters
+    : public mlir::shortnail::impl::CoreDSLExplodeStructRegistersBase<
+          CoreDSLExplodeStructRegisters> {
+  using CoreDSLExplodeStructRegistersBase::CoreDSLExplodeStructRegistersBase;
+
+  void runOnOperation() override {
+    coredsl::ISAXOp isax = getOperation();
+    const ExplodedFieldsMap explodedFields = explodeStateElements(isax);
+
+    isax.walk([&](Operation *op) {
+      if (auto getOp = dyn_cast<coredsl::GetOp>(op)) {
+        auto found = explodedFields.find(getOp.getSym());
+        if (found != explodedFields.end()) {
+          rewriteGet(getOp, found->second);
+        }
+      } else if (auto setOp = dyn_cast<coredsl::SetOp>(op)) {
+        auto found = explodedFields.find(setOp.getSym());
+        if (found != explodedFields.end()) {
+          rewriteSet(setOp, found->second);
+        }
+      }
+    });
+  }
+};
+
+} // namespace
