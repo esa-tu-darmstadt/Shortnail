@@ -1,4 +1,4 @@
-// RUN: shortnail-opt %s -coredsl-explode-struct-values | FileCheck %s --implicit-check-not=hw.struct --implicit-check-not=hw.aggregate
+// RUN: shortnail-opt %s -coredsl-explode-struct-values | FileCheck %s --implicit-check-not=hw.struct
 
 // CHECK-LABEL: coredsl.isax "Constants"
 coredsl.isax "Constants" {
@@ -38,5 +38,15 @@ coredsl.isax "Constants" {
     // CHECK: return %[[X]], %[[Y]] : si8, i8
     %0 = hw.aggregate_constant [-1 : i8, 4 : si8] : !hw.struct<x: si8, y: i8>
     return %0 : !hw.struct<x: si8, y: i8>
+  }
+
+  // Arrays are not divided
+  // CHECK-LABEL: func.func @array(
+  func.func @array() -> !hw.struct<x: ui8, a: !hw.array<2xi4>> {
+    // CHECK-DAG: %[[X:.*]] = hwarith.constant 1 : ui8
+    // CHECK-DAG: %[[A:.*]] = hw.aggregate_constant [2 : i4, 3 : i4] : !hw.array<2xi4>
+    // CHECK: return %[[X]], %[[A]] : ui8, !hw.array<2xi4>
+    %0 = hw.aggregate_constant [1 : ui8, [2 : i4, 3 : i4]] : !hw.struct<x: ui8, a: !hw.array<2xi4>>
+    return %0 : !hw.struct<x: ui8, a: !hw.array<2xi4>>
   }
 }

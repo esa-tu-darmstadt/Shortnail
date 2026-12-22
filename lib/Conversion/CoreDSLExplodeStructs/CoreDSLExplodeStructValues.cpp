@@ -5,7 +5,6 @@
 
 #include "circt/Dialect/HW/HWDialect.h"
 #include "circt/Dialect/HW/HWOps.h"
-#include "circt/Dialect/HW/HWTypes.h"
 #include "circt/Dialect/HWArith/HWArithOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -106,18 +105,25 @@ static ArrayAttr convertAttrs(ArrayAttr attrs, TypeRange types) {
   return ArrayAttr::get(attrs.getContext(), newAttrs);
 }
 
-// Creates one constant per scalar. Fails for types without a constant op.
-static LogicalResult flattenConstant(OpBuilder &b, Location loc,
-                                     Attribute value, Type type,
-                                     SmallVectorImpl<Value> &scalars) {
+// Returns whether a constant of the type can be divided by flattenConstant
+static bool isSupportedConstantType(Type type) {
+  if (auto structType = dyn_cast<hw::StructType>(type)) {
+    return llvm::all_of(structType.getElements(), [](const auto &member) {
+      return isSupportedConstantType(member.type);
+    });
+  }
+  return isa<IntegerType, hw::ArrayType, hw::UnpackedArrayType>(type);
+}
+
+// Creates one constant per scalar
+static void flattenConstant(OpBuilder &b, Location loc, Attribute value,
+                            Type type, SmallVectorImpl<Value> &scalars) {
   if (auto structType = dyn_cast<hw::StructType>(type)) {
     for (auto [member, memberValue] :
          llvm::zip_equal(structType.getElements(), cast<ArrayAttr>(value))) {
-      if (failed(flattenConstant(b, loc, memberValue, member.type, scalars))) {
-        return failure();
-      }
+      flattenConstant(b, loc, memberValue, member.type, scalars);
     }
-    return success();
+    return;
   }
   if (auto intType = dyn_cast<IntegerType>(type)) {
     // The signedness of the attribute may differ from the member type
@@ -125,15 +131,23 @@ static LogicalResult flattenConstant(OpBuilder &b, Location loc,
         IntegerAttr::get(intType, cast<IntegerAttr>(value).getValue());
     if (!intType.isSignless()) {
       scalars.push_back(hwarith::ConstantOp::create(b, loc, intType, intAttr));
-      return success();
+      return;
     }
     value = intAttr;
   }
   Operation *constant = hw::materializeConstant(b, value, type, loc);
-  if (!constant) {
-    return failure();
-  }
+  assert(constant && "unsupported constant type");
   scalars.push_back(constant->getResult(0));
+}
+
+// The struct operations also accept type aliases of structs, which are not
+// converted
+static LogicalResult rejectTypeAliases(Operation *op) {
+  auto isAlias = [](Type type) { return isa<hw::TypeAliasType>(type); };
+  if (llvm::any_of(op->getOperandTypes(), isAlias) ||
+      llvm::any_of(op->getResultTypes(), isAlias)) {
+    return op->emitError("type aliases of structs are not supported");
+  }
   return success();
 }
 
@@ -146,11 +160,15 @@ struct AggregateConstantPattern
   LogicalResult
   matchAndRewrite(hw::AggregateConstantOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    SmallVector<Value> scalars;
-    if (failed(flattenConstant(rewriter, op.getLoc(), op.getFields(),
-                               op.getType(), scalars))) {
-      return rewriter.notifyMatchFailure(op, "unsupported member type");
+    // Patterns must not fail after modifying the IR
+    if (!isSupportedConstantType(op.getType())) {
+      op.emitError("constant structs only support members that are integers, "
+                   "arrays or other structs");
+      return failure();
     }
+    SmallVector<Value> scalars;
+    flattenConstant(rewriter, op.getLoc(), op.getFields(), op.getType(),
+                    scalars);
     rewriter.replaceOpWithMultiple(op, {scalars});
     return success();
   }
@@ -162,6 +180,9 @@ struct StructCreatePattern : public OpConversionPattern<hw::StructCreateOp> {
   LogicalResult
   matchAndRewrite(hw::StructCreateOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (failed(rejectTypeAliases(op))) {
+      return failure();
+    }
     SmallVector<Value> scalars = flattenValues(adaptor.getInput());
     rewriter.replaceOpWithMultiple(op, {scalars});
     return success();
@@ -174,6 +195,9 @@ struct StructExtractPattern : public OpConversionPattern<hw::StructExtractOp> {
   LogicalResult
   matchAndRewrite(hw::StructExtractOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (failed(rejectTypeAliases(op))) {
+      return failure();
+    }
     rewriter.replaceOpWithMultiple(
         op, {splitMembers(adaptor.getInput(),
                           op.getInput().getType())[op.getFieldIndex()]});
@@ -187,6 +211,9 @@ struct StructExplodePattern : public OpConversionPattern<hw::StructExplodeOp> {
   LogicalResult
   matchAndRewrite(hw::StructExplodeOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (failed(rejectTypeAliases(op))) {
+      return failure();
+    }
     rewriter.replaceOpWithMultiple(
         op, splitScalars(adaptor.getInput(), op.getResultTypes()));
     return success();
@@ -199,6 +226,9 @@ struct StructInjectPattern : public OpConversionPattern<hw::StructInjectOp> {
   LogicalResult
   matchAndRewrite(hw::StructInjectOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (failed(rejectTypeAliases(op))) {
+      return failure();
+    }
     SmallVector<ValueRange> members =
         splitMembers(adaptor.getInput(), op.getInput().getType());
     members[op.getFieldIndex()] = adaptor.getNewValue();
@@ -241,6 +271,16 @@ struct ConvertTypesPattern : public ConversionPattern {
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<ValueRange> operands,
                   ConversionPatternRewriter &rewriter) const override {
+    if (auto call = dyn_cast<func::CallOp>(op)) {
+      ArrayAttr argAttrs = call.getArgAttrsAttr();
+      ArrayAttr resAttrs = call.getResAttrsAttr();
+      if ((argAttrs && argAttrs.size() != op->getNumOperands()) ||
+          (resAttrs && resAttrs.size() != op->getNumResults())) {
+        return rewriter.notifyMatchFailure(
+            op, "number of argument or result attributes does not match");
+      }
+    }
+
     OperationState state(op->getLoc(), op->getName());
     state.addOperands(flattenValues(operands));
     state.addAttributes(op->getAttrs());
@@ -297,7 +337,7 @@ struct FuncPattern : public OpConversionPattern<func::FuncOp> {
   }
 };
 
-// The upstream pattern only supports 1:1 conversions
+// The upstream pattern only supports 1:1 conversions and drops attributes
 struct SwitchPattern : public OpConversionPattern<cf::SwitchOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -367,7 +407,7 @@ struct CoreDSLExplodeStructValues
                  StructExtractPattern, StructExplodePattern,
                  StructInjectPattern, SelectPattern, FuncPattern>(converter,
                                                                   &ctx);
-    // Must be preferred over the upstream pattern, which drops attributes
+    // Must be preferred over the upstream pattern
     patterns.add<SwitchPattern>(converter, &ctx, /*benefit=*/2);
     target.addIllegalOp<hw::StructCreateOp, hw::StructExtractOp,
                         hw::StructExplodeOp, hw::StructInjectOp>();
@@ -387,6 +427,7 @@ struct CoreDSLExplodeStructValues
     // Folding constant structs creates hw.constant ops with non-signless types,
     // which are invalid: https://github.com/llvm/circt/issues/11309
     config.foldingMode = DialectConversionFoldingMode::Never;
+    config.allowPatternRollback = false;
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns), config))) {
       signalPassFailure();

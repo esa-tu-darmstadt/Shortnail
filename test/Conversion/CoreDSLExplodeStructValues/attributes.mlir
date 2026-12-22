@@ -41,6 +41,10 @@ coredsl.isax "Attributes" {
     default {
       scf.yield %5 : !hw.struct<x: ui32, y: si8>
     }
+    // The call can only have argument and result attributes in the generic form
+    // CHECK: arg_attrs = [{test.a}, {test.a}, {test.b}]
+    // CHECK-SAME: res_attrs = [{test.c}, {test.d}, {test.d}]
+    %7:2 = "func.call"(%s, %v) {callee = @decl, arg_attrs = [{test.a}, {test.b}], res_attrs = [{test.c}, {test.d}]} : (!hw.struct<x: ui32, y: si8>, ui8) -> (ui8, !hw.struct<x: ui32, y: si8>)
     return
   }
 
