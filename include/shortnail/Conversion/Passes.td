@@ -71,6 +71,9 @@ def CoreDSLLegalizeCF : Pass<"coredsl-legalize-cf", "::mlir::coredsl::ISAXOp"> {
 
   let dependentDialects = [
     "::mlir::coredsl::CoreDSLDialect",
+    "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect",
+    "::circt::hwarith::HWArithDialect",
   ];
 }
 
