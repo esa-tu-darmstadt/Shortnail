@@ -142,10 +142,8 @@ static void flattenConstant(OpBuilder &b, Location loc, Attribute value,
 
 // The struct operations also accept type aliases of structs, which are not
 // converted
-static LogicalResult rejectTypeAliases(Operation *op) {
-  auto isAlias = [](Type type) { return isa<hw::TypeAliasType>(type); };
-  if (llvm::any_of(op->getOperandTypes(), isAlias) ||
-      llvm::any_of(op->getResultTypes(), isAlias)) {
+static LogicalResult rejectTypeAlias(Operation *op, Value structValue) {
+  if (isa<hw::TypeAliasType>(structValue.getType())) {
     return op->emitError("type aliases of structs are not supported");
   }
   return success();
@@ -180,7 +178,7 @@ struct StructCreatePattern : public OpConversionPattern<hw::StructCreateOp> {
   LogicalResult
   matchAndRewrite(hw::StructCreateOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (failed(rejectTypeAliases(op))) {
+    if (failed(rejectTypeAlias(op, op->getResult(0)))) {
       return failure();
     }
     SmallVector<Value> scalars = flattenValues(adaptor.getInput());
@@ -195,7 +193,7 @@ struct StructExtractPattern : public OpConversionPattern<hw::StructExtractOp> {
   LogicalResult
   matchAndRewrite(hw::StructExtractOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (failed(rejectTypeAliases(op))) {
+    if (failed(rejectTypeAlias(op, op->getOperand(0)))) {
       return failure();
     }
     rewriter.replaceOpWithMultiple(
@@ -211,7 +209,7 @@ struct StructExplodePattern : public OpConversionPattern<hw::StructExplodeOp> {
   LogicalResult
   matchAndRewrite(hw::StructExplodeOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (failed(rejectTypeAliases(op))) {
+    if (failed(rejectTypeAlias(op, op->getOperand(0)))) {
       return failure();
     }
     rewriter.replaceOpWithMultiple(
@@ -226,7 +224,7 @@ struct StructInjectPattern : public OpConversionPattern<hw::StructInjectOp> {
   LogicalResult
   matchAndRewrite(hw::StructInjectOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (failed(rejectTypeAliases(op))) {
+    if (failed(rejectTypeAlias(op, op->getOperand(0)))) {
       return failure();
     }
     SmallVector<ValueRange> members =

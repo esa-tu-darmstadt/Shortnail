@@ -39,4 +39,15 @@ coredsl.isax "StructOps" {
     %0 = arith.select %c, %a, %b : !hw.struct<x: ui32, y: si8>
     return %0 : !hw.struct<x: ui32, y: si8>
   }
+
+  // Members with a type alias are scalars like any other member
+  // CHECK-LABEL: func.func @aliasMember(
+  // CHECK-SAME: %[[A:.*]]: !hw.typealias<@scope::@T, i8>, %[[B:.*]]: ui8)
+  func.func @aliasMember(%a : !hw.typealias<@scope::@T, i8>, %b : ui8) -> (!hw.typealias<@scope::@T, i8>, ui8) {
+    // CHECK-NEXT: return %[[A]], %[[B]]
+    %0 = hw.struct_create (%a, %b) : !hw.struct<a: !hw.typealias<@scope::@T, i8>, b: ui8>
+    %1 = hw.struct_extract %0["a"] : !hw.struct<a: !hw.typealias<@scope::@T, i8>, b: ui8>
+    %2 = hw.struct_extract %0["b"] : !hw.struct<a: !hw.typealias<@scope::@T, i8>, b: ui8>
+    return %1, %2 : !hw.typealias<@scope::@T, i8>, ui8
+  }
 }
