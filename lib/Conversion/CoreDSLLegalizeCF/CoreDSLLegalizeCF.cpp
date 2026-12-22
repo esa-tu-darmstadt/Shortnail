@@ -152,7 +152,10 @@ struct CoreDSLLegalizeCF
                            scf::SCFDialect, func::FuncDialect>();
     target.addIllegalOp<scf::IndexSwitchOp>();
     patterns.insert<IndexSwitchToSCFIf>(&ctx);
-    if (failed(applyFullConversion(isaxOp, target, std::move(patterns)))) {
+    ConversionConfig config;
+    config.allowPatternRollback = false;
+    if (failed(
+            applyFullConversion(isaxOp, target, std::move(patterns), config))) {
       return signalPassFailure();
     }
   }
