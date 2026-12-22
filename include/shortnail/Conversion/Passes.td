@@ -71,6 +71,9 @@ def CoreDSLLegalizeCF : Pass<"coredsl-legalize-cf", "::mlir::coredsl::ISAXOp"> {
 
   let dependentDialects = [
     "::mlir::coredsl::CoreDSLDialect",
+    "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect",
+    "::circt::hwarith::HWArithDialect",
   ];
 }
 
@@ -97,10 +100,48 @@ def CoreDSLExplodeStructRegisters : Pass<"coredsl-explode-struct-registers", "::
     removes struct registers, not struct values: `hw.struct_create` and
     `hw.struct_extract` remain until canonicalization folds them, which is not
     possible for struct values that pass through control flow, e.g. `scf.if`.
+    Use `-coredsl-explode-struct-values` afterwards to remove them.
   }];
   let dependentDialects = [
     "::mlir::coredsl::CoreDSLDialect",
     "::circt::hw::HWDialect",
+  ];
+}
+
+def CoreDSLExplodeStructValues : Pass<"coredsl-explode-struct-values", "::mlir::coredsl::ISAXOp"> {
+  let summary = "Divide struct values into multiple scalar values";
+  let description = [{
+    Replaces struct values by one scalar value per (nested) struct member. The
+    following operations are supported:
+
+    - `hw.struct_create`, `hw.struct_extract`, `hw.struct_explode`,
+      `hw.struct_inject` and `hw.aggregate_constant`, which are removed
+    - `arith.select`
+    - `scf.if`, `scf.for`, `scf.while`, `scf.index_switch` and
+      `scf.execute_region`
+    - `cf.br`, `cf.cond_br` and `cf.switch`
+    - `func.func`, `func.call` and `func.return`. Attributes of a struct argument
+      or result are applied to all of its scalars.
+
+    All other operations keep using structs: `hw.struct_create` and
+    `hw.struct_extract` are inserted where they produce or use a struct. In
+    particular, this applies to accesses of struct registers, so
+    `-coredsl-explode-struct-registers` should run before this pass.
+
+    Type aliases of structs, `func.constant` and `func.call_indirect` with struct
+    types, and constant structs with members that are neither integers, arrays nor
+    structs are not supported.
+
+    Unreachable blocks are erased.
+
+    Run this pass before any pass that canonicalizes, such as `-canonicalize`,
+    `-inline` or `-coredsl-to-python`, because canonicalization does not support
+    constant structs (https://github.com/llvm/circt/issues/11309).
+  }];
+  let dependentDialects = [
+    "::mlir::coredsl::CoreDSLDialect",
+    "::circt::hw::HWDialect",
+    "::circt::hwarith::HWArithDialect",
   ];
 }
 

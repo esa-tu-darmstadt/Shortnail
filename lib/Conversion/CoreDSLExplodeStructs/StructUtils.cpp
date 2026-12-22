@@ -5,6 +5,18 @@
 using namespace mlir;
 using namespace circt;
 
+void mlir::shortnail::flattenStructType(Type type,
+                                        SmallVectorImpl<Type> &scalarTypes) {
+  auto structType = dyn_cast<hw::StructType>(type);
+  if (!structType) {
+    scalarTypes.push_back(type);
+    return;
+  }
+  for (const hw::StructType::FieldInfo &member : structType.getElements()) {
+    flattenStructType(member.type, scalarTypes);
+  }
+}
+
 void mlir::shortnail::flattenStruct(OpBuilder &b, Location loc, Value value,
                                     SmallVectorImpl<Value> &scalars) {
   auto type = dyn_cast<hw::StructType>(value.getType());
